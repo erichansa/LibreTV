@@ -9,7 +9,7 @@ export async function POST(req: Request) {
   const denied = guardRequest(req);
   if (denied) return denied;
   try {
-    const { source, page: num, type, tag, sort } = await req.json();
+    const { source, page: num, type, tag, sort, actor, castFilter } = await req.json();
     if (!Number.isInteger(num) || num < 1 || num > 1000) return new Response(null,{status:400});
     if (source) {
       if (typeof source.url !== 'string' || source.isAdult || !(await checkUpstreamAllowed(source.url)).ok)
@@ -17,18 +17,21 @@ export async function POST(req: Request) {
       const api = new URL(source.url);
       api.searchParams.set('ac','videolist');
       api.searchParams.set('pg',String(num));
+      if(typeof actor==='string' && actor.trim())api.searchParams.set(castFilter?'actor':'wd',actor.trim().slice(0,80));
       const response = await fetchUpstream(api.href,{headers:cmsRequestHeaders(),timeoutMs:6500,retries:0});
       if (!response.ok) throw Error();
       const raw = await response.json();
       const aliases = new Map<string,string[]>();
+      const cast = new Map<string,string>();
       if(Array.isArray(raw.list)){
         for(const row of raw.list){
+          cast.set(String(row?.vod_id),String(row?.vod_actor||'').slice(0,550));
           const names = [row?.vod_en,row?.vod_sub].filter(x=>typeof x==='string').join('|');
           aliases.set(String(row?.vod_id),names.slice(0,240).split(/[|,，、/]/).filter(Boolean).slice(0,6));
         }
       }
       const items = filterAdultResults(parseSearchList(raw,source),true).map(it=>({
-        title:it.name,cover:it.pic,rating:'',note:it.remarks||it.year,id:it.vodId,aliases:aliases.get(it.vodId)
+        ...it,cast:cast.get(it.vodId),title:it.name,cover:it.pic,rating:'',note:it.remarks||it.year,id:it.vodId,aliases:aliases.get(it.vodId)
       }));
       return NextResponse.json({items,more:raw.pagecount ? num < Number(raw.pagecount) : items.length>0});
     }
@@ -123,22 +126,31 @@ button,input{font-size:1.5vw;padding:.55vw 1.15vw;margin:.35vw .7vw .35vw 0}
 #suggest button:first-child{border-color:#62efd0}
 #kw{width:43%}
 @media(max-width:850px){#kw{width:95%}#suggest button{width:46%}#guide{font-size:16px}}
+#tools button{font-size:1.32vw}
+#filmLabel{margin:.8vw 0 .2vw;font-size:1.24vw;color:#b5c8dc}
+#films button{color:#70edda;border-color:#28505a}
+#films button:focus{color:#081324}
+#list span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#choices button:focus,#byActor:focus,#byTitle:focus{outline:4px solid white}
+@media(max-width:850px){#tools button,#filmLabel{font-size:16px}}
 </style></head>
 <body><header>Libre<b>TV</b><small>LG　/　客厅版</small></header>
 <noscript>请开启浏览器的 JavaScript 功能。</noscript>
 <section id="login" hidden><h1>欢迎回来</h1><form id="auth"><input id="pw" type="password" placeholder="输入原站访问密码" aria-label="访问密码" required><button class="primary">进入</button></form></section>
 <section id="home" hidden>
 <div id="bar"><button id="find">搜索</button><button id="settings">片源</button></div>
-<form id="search" hidden><input id="kw" placeholder="首字母 / 英文 · lldq / bat" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="影片名称" required maxlength="100"><button class="primary">智能搜索</button><button type="button" id="literal">按原文搜</button><button type="button" id="extend">扩充片库</button><div id="guide" role="status"></div><div id="suggest"></div></form>
+<form id="search" hidden><div><button id="byTitle" type="button" class="primary">片名</button><button id="byActor" type="button">演员</button></div><input id="kw" placeholder="首字母 / 英文 · lldq / bat" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="影片名称" required maxlength="100"><button class="primary">智能搜索</button><button type="button" id="literal">按原文搜</button><button type="button" id="extend">扩充片库</button><div id="guide" role="status"></div><div id="suggest"></div></form>
 <div id="config" hidden><p id="count"></p><input id="url" placeholder="点播 API 或订阅网址" aria-label="片源网址"><button id="add">加点播源</button><button id="sub">加订阅</button><button id="clear">清除本机添加项</button></div>
 </section>
 <section id="detail" hidden><button id="back">‹ 返回搜索</button><h1 id="title"></h1><div id="episodes"></div></section>
 <section id="player" hidden><video id="v" controls playsinline tabindex="0"></video><br><button id="stop">‹ 返回选集</button><button id="play" class="primary">播放 / 暂停</button><button id="full">全屏</button><button id="next">下一集</button><button id="mode">切换线路</button></section>
 <div id="catalog" hidden><div id="channels"></div><div id="sorts"></div><div id="filters"></div></div>
 <button id="resultsBack" hidden>‹ 返回片库</button>
+<div id="tools" hidden><button id="fkind">类型</button><button id="fyear">年份</button><button id="farea">地区</button><button id="fsource">片源</button><button id="forder">排序</button><button id="allFilters">重置</button><div id="choices"></div>
+<div id="filmLabel" hidden>代表作 · 点片名另查片源</div><div id="films"></div></div>
 <div id="msg" role="status">正在连接 LibreTV…</div>
 <button id="retry" onclick="location.reload()">重新加载</button>
-<div id="grid" hidden><div id="wall"></div><button id="more">加载更多 ↓</button></div><div id="list"></div>
+<div id="grid" hidden><div id="wall"></div><button id="more">加载更多 ↓</button></div><div id="list"></div><button id="actorMore" hidden>继续查找作品 ↓</button>
 <script>
 (function(){
 'use strict';
@@ -153,6 +165,8 @@ function show(id){
   ['login','home','detail','player'].forEach(function(x){el(x).hidden=x!==id;});
   el('list').hidden=id!=='home';
   el('resultsBack').hidden=id!=='home'||!results;
+  el('tools').hidden=id!=='home'||!results;
+  el('actorMore').hidden=id!=='home'||!results||!resultActor||!hasNext;
   el('grid').hidden=el('catalog').hidden=id!=='home'||results;
   el('retry').hidden=true;
   msg(''); window.scrollTo(0,0);
@@ -369,6 +383,98 @@ function plain(s){return String(s||'').toLowerCase().replace(/[^a-z0-9\u4e00-\u9
 function initials(s){
   return plain(s).replace(/[\u4e00-\u9fff]/g,function(c){return han.charAt(c.charCodeAt(0)-19968);});
 }
+var actorMode=false,people=[],personMap=Object.create(null),credits=Object.create(null),actorToken=0;
+function person(name,aliases,films){
+  if(typeof name!=='string')return;
+  name=name.trim().slice(0,60);
+  var key=plain(name);
+  if(!key||key.length<2||/^(未知|不详|暂无|佚名|演员|暂无资料|null|unknown|none)$/.test(key))return;
+  if(personMap[key])return personMap[key];
+  if(people.length>=3500)return;
+  var names=[name].concat(aliases||[]),keys=[];
+  names.forEach(function(a){
+    var simple=plain(a),abbr=initials(a);
+    if(!simple)return;
+    keys.push(simple,abbr);
+    if(/^[a-z]/i.test(a))keys.push(a.toLowerCase().split(/[ .-]+/).map(function(w){return w.charAt(0);}).join(''));
+    if(/^[沈曾单解区乐]/.test(a))keys.push(({沈:'s',曾:'z',单:'s',解:'x',区:'o',乐:'y'})[a[0]]+abbr.slice(1));
+  });
+  var p={name:name,keys:keys,order:people.length,names:names,films:films||[]};
+  people.push(p);names.forEach(function(a){personMap[plain(a)]=p;});return p;
+}
+// Shortcuts only. Actual source results require a matching cast credit.
+function seedPeople(){
+  var rows=[
+    '刘德华/Andy Lau/刘徳华/劉德華/Liu Dehua|无间道|天下无贼|暗战|桃姐|拆弹专家|流浪地球2|天若有情',
+    '周星驰/Stephen Chow/周星馳/Zhou Xingchi|功夫|少林足球|喜剧之王|大话西游|唐伯虎点秋香|逃学威龙',
+    '成龙/Jackie Chan/成龍/Cheng Long|警察故事|尖峰时刻|醉拳|我是谁|十二生肖',
+    '周润发/Chow Yun Fat/周潤發|英雄本色|赌神|卧虎藏龙|让子弹飞',
+    '梁朝伟/Tony Leung/梁朝偉|无间道|花样年华|重庆森林|一代宗师',
+    '张国荣/Leslie Cheung/張國榮|霸王别姬|阿飞正传|倩女幽魂|英雄本色',
+    '张曼玉/Maggie Cheung/張曼玉|花样年华|甜蜜蜜|青蛇',
+    '张学友/Jacky Cheung/張學友|旺角卡门|东成西就',
+    '古天乐/Louis Koo/古天樂|寻秦记|明日战记|扫毒',
+    '刘青云/Sean Lau/劉青雲|神探|暗战|窃听风云',
+    '李连杰/Jet Li/李連杰|英雄|黄飞鸿|精武英雄|霍元甲',
+    '甄子丹/Donnie Yen|叶问|导火线|杀破狼',
+    '林正英/Lam Ching Ying|僵尸先生|一眉道人',
+    '周杰伦/Jay Chou/周杰倫|不能说的秘密|头文字D',
+    '王祖贤/Joey Wong/王祖賢|倩女幽魂|青蛇',
+    '舒淇/Shu Qi|非诚勿扰|刺客聂隐娘',
+    '吴京/Wu Jing/吳京|战狼2|流浪地球|长津湖',
+    '沈腾/Shen Teng/沈騰|西虹市首富|夏洛特烦恼|飞驰人生|独行月球',
+    '马丽/Ma Li/馬麗|夏洛特烦恼|独行月球|第二十条',
+    '贾玲/Jia Ling|你好，李焕英|热辣滚烫',
+    '黄渤/Huang Bo/黃渤|疯狂的石头|一出好戏|心花路放',
+    '徐峥/Xu Zheng|我不是药神|人在囧途|泰囧',
+    '王宝强/Wang Baoqiang|唐人街探案|士兵突击|八角笼中',
+    '张译/Zhang Yi|狂飙|万里归途|悬崖之上',
+    '张颂文|狂飙|隐秘的角落','雷佳音|人世间|长安十二时辰','胡歌/Hu Ge|琅琊榜|繁花|伪装者',
+    '靳东|伪装者|我的前半生','张若昀|庆余年|雪中悍刀行','陈道明|庆余年|康熙王朝','陈宝国|大明王朝1566|大宅门',
+    '姜文|让子弹飞|鬼子来了','葛优|活着|非诚勿扰','陈坤|金粉世家|画皮','孙红雷|潜伏|扫黑风暴',
+    '刘亦菲/Crystal Liu/Liu Yifei|去有风的地方|梦华录|神雕侠侣|玫瑰的故事',
+    '赵丽颖/Zhao Liying|知否知否应是绿肥红瘦|风吹半夏|花千骨','杨幂/Yang Mi|三生三世十里桃花|宫',
+    '杨紫/Yang Zi|长相思|家有儿女','迪丽热巴/Dilraba|你是我的荣耀|长歌行','孙俪|甄嬛传|芈月传',
+    '周迅|如懿传|画皮','巩俐/Gong Li|活着|红高粱','章子怡/Zhang Ziyi|卧虎藏龙|一代宗师',
+    '肖战/Xiao Zhan|陈情令|梦中的那片海','王一博/Wang Yibo|陈情令|无名','易烊千玺/Jackson Yee|少年的你|长津湖',
+    '汤姆·克鲁斯/Tom Cruise/汤姆克鲁斯/阿汤哥|碟中谍|壮志凌云|明日边缘',
+    '汤姆·汉克斯/Tom Hanks|阿甘正传|荒岛余生|拯救大兵瑞恩',
+    '莱昂纳多·迪卡普里奥/Leonardo DiCaprio/小李子|泰坦尼克号|盗梦空间|荒野猎人',
+    '布拉德·皮特/Brad Pitt|搏击俱乐部|七宗罪|特洛伊',
+    '基努·里维斯/Keanu Reeves|黑客帝国|疾速追杀|生死时速',
+    '克里斯蒂安·贝尔/Christian Bale|蝙蝠侠：黑暗骑士|极速车王',
+    '罗伯特·帕丁森/Robert Pattinson|新蝙蝠侠|信条',
+    '小罗伯特·唐尼/Robert Downey Jr|钢铁侠|复仇者联盟',
+    '斯嘉丽·约翰逊/Scarlett Johansson|黑寡妇|超体|复仇者联盟',
+    '杰森·斯坦森/Jason Statham|非常人贩|巨齿鲨|养蜂人',
+    '阿诺·施瓦辛格/Arnold Schwarzenegger|终结者|真实的谎言',
+    '安妮·海瑟薇/Anne Hathaway|星际穿越|穿普拉达的女王',
+    '马特·达蒙/Matt Damon|火星救援|谍影重重','威尔·史密斯/Will Smith|当幸福来敲门|黑衣人'
+  ];
+  rows.forEach(function(row){var a=row.split('|'),names=a.shift().split('/');person(names.shift(),names,a);});
+}
+function castOf(row){
+  return String(row.cast||'').split(/[,，、;；/|\n]+/).map(function(n){return n.trim();}).filter(Boolean).slice(0,25);
+}
+function credit(row){
+  if(!row.cast||!row.name||!row.vodId)return;
+  castOf(row).forEach(function(n){
+    var p=person(n);if(!p)return;
+    var k=plain(p.name),a=credits[k]||(credits[k]=[]);
+    if(a.length<150&&!a.some(function(x){return x.sourceUrl===row.sourceUrl&&x.vodId===row.vodId;}))a.push(row);
+  });
+}
+function changeMode(actor){
+  actorMode=actor;
+  el('byActor').className=actor?'primary':'';
+  el('byTitle').className=actor?'':'primary';
+  el('kw').placeholder=actor?'演员 · ldh / Jackie / zxc':'片名 · lldq / bat';
+  el('kw').setAttribute('aria-label',actor?'演员姓名':'影片名称');
+  el('kw').value='';suggest();el('kw').focus();
+}
+el('byTitle').onclick=function(){changeMode(false);};
+el('byActor').onclick=function(){changeMode(true);};
+
 function remember(name,aliases){
   if(typeof name!=='string')return;
   name=name.trim().slice(0,100);
@@ -403,6 +509,7 @@ function readTitles(){
 }
 function learn(rows){
   rows.forEach(function(r){
+    credit(r);
     var name=r.title||r.name;
     if(typeof name!=='string'||!name)return;
     var aliases=Array.isArray(r.aliases)?r.aliases:[];
@@ -442,7 +549,7 @@ function distance(q,s,max){
 function matches(raw){
   var q=plain(raw),hits=[],limit=q.length>=7?2:q.length>=3?1:0;
   if(!q)return [];
-  library.forEach(function(entry){
+  (actorMode?people:library).forEach(function(entry){
     var score=Infinity;
     entry.keys.forEach(function(k){
       var pos=k.indexOf(q),n=Infinity;
@@ -464,6 +571,7 @@ function suggest(){
   var raw=el('kw').value.trim(),box=el('suggest');
   box.textContent='';suggestions=matches(raw);
   el('guide').textContent=raw?(suggestions.length?'按 ↓ 选片，确认搜索 · 也可按原文搜索':'暂未匹配，可扩充片库或按原文搜索'):'输入拼音首字母或英文片段，如 lldq、bat';
+  if(actorMode)el('guide').textContent=raw?(suggestions.length?'按 ↓ 选演员，确认查作品':'未匹配演员，可按原文搜或扩充片库'):'演员首字母或英文名 · ldh 刘德华 / zxc 周星驰 / jackie 成龙';
   suggestions.forEach(function(hit){
     var n=hit.entry.name;
     var b=button('suggest',n,function(){choose(n);});
@@ -473,7 +581,7 @@ function suggest(){
   el('extend').hidden=!sources.length||library.length>=3000;
 }
 function choose(n){
-  clearTimeout(timer);chosen=null;el('kw').value=n;el('search').hidden=true;searchTitle(n);
+  clearTimeout(timer);chosen=null;el('kw').value=n;el('search').hidden=true;if(actorMode)searchActor(n);else searchTitle(n);
 }
 function extend(){
   if(!sources.length||library.length>=3000)return;
@@ -497,8 +605,9 @@ el('find').onclick=function(){
     if(!batch)extend();
   }
 };
-seed();
+seed();seedPeople();
 function restore(){
+  el('tools').hidden=el('actorMore').hidden=true;
   results=false;serial++;busy=false;el('grid').hidden=el('catalog').hidden=false;el('resultsBack').hidden=true;el('list').textContent='';
   el('config').hidden=true;el('search').hidden=true;el('retry').hidden=true;
   if(chosen){chosen.focus();window.scrollTo(0,scrollY);}else el('channels').firstChild.focus();
@@ -508,10 +617,12 @@ function restore(){
 el('resultsBack').onclick=restore;
 
 function openItem(it,target){
+        if(pending){actorToken++;pending=0;hasNext=true;}
         last=target;serial++;busy=false;msg('正在读取剧集…');window.scrollTo(0,0);
         var src=sources.filter(function(s){return it.sourceUrl?s.url===it.sourceUrl:s.key===it.sourceKey;})[0];
         if(!src){msg('片源已变更，请重新搜索');return;}
         request('detail?id='+enc(it.vodId)+'&source='+enc(JSON.stringify(src)),null,function(d){
+          if(d.videoInfo&&d.videoInfo.actor)credit({cast:d.videoInfo.actor,name:it.name,vodId:it.vodId,year:it.year,area:it.area,typeName:it.typeName,sourceUrl:src.url,sourceName:src.name});
           eps=d.episodes||[];if(!eps.length){msg('此片源没有可播放的剧集');return;}
           show('detail');el('title').textContent=it.name+' · '+src.name;el('episodes').textContent='';
           eps.forEach(function(url,i){button('episodes',eps.length===1?'播放':'第 '+(i+1)+' 集',function(){start(i,false);});});
@@ -524,41 +635,174 @@ el('search').onsubmit=function(e){
   var top=matches(wd)[0];
   choose(top&&/^[a-z0-9 .'-]+$/i.test(wd)&&plain(wd).length>=2?top.entry.name:wd);
 };
+var resultName='',resultActor=null,filterState={},failures=0,pending=0,actorPage=1,hasNext=false,actorBatch=0;
+function resetFilters(){filterState={kind:'全部',year:'全部',area:'全部',source:'全部',order:'默认'};}
+function beginResults(wd,p){
+  actorToken++;serial++;results=true;busy=false;resultName=wd;resultActor=p;items=[];failures=0;pending=0;
+  el('choices').textContent='';resetFilters();el('grid').hidden=el('catalog').hidden=true;
+  el('resultsBack').hidden=false;el('resultsBack').focus();window.scrollTo(0,0);
+  el('search').hidden=el('config').hidden=el('retry').hidden=el('tools').hidden=true;
+  el('list').textContent='';msg('正在搜索「'+wd+'」…');
+}
+function yearOf(it){var y=String(it.year||'').match(/(?:19|20)[0-9]{2}/);return y?Number(y[0]):0;}
+function field(it,k){
+  if(k==='year')return String(yearOf(it)||'未知');
+  if(k==='source')return it.sourceName||'未知';
+  if(k==='area')return it.area||'未知';
+  return it.typeName||'未分类';
+}
+function options(k){
+  if(k==='order')return ['默认','年份新 → 旧','年份旧 → 新','片名 A–Z'];
+  var a=[];
+  items.forEach(function(it){var x=field(it,k);if(a.indexOf(x)<0)a.push(x);});
+  if(k==='year')a.sort(function(x,y){return (Number(y)||0)-(Number(x)||0);});
+  return ['全部'].concat(a);
+}
+function pickFilter(k,b){
+  var box=el('choices');box.textContent='';
+  options(k).forEach(function(value){
+    var btn=button('choices',value,function(){filterState[k]=value;box.textContent='';paint();b.focus();});
+    if(filterState[k]===value)btn.className='primary';
+  });
+  box.firstChild.focus();
+}
+var filters={kind:'类型',year:'年份',area:'地区',source:'片源',order:'排序'};
+Object.keys(filters).forEach(function(k){el('f'+k).onclick=function(){pickFilter(k,this);};});
+el('allFilters').onclick=function(){resetFilters();el('choices').textContent='';paint();};
+function paint(){
+  el('tools').hidden=false;
+  Object.keys(filters).forEach(function(k){
+    var b=el('f'+k);b.textContent=filters[k]+' · '+filterState[k]+' ▾';
+    b.hidden=k!=='order'&&options(k).length<=2&&filterState[k]==='全部';
+  });
+  el('allFilters').hidden=!items.length;
+  el('forder').hidden=!items.length;
+  var rows=items.filter(function(it){
+    return ['kind','year','area','source'].every(function(k){return filterState[k]==='全部'||field(it,k)===filterState[k];});
+  });
+  var order=filterState.order;
+  if(order==='片名 A–Z')rows.sort(function(a,b){return a.name.localeCompare(b.name,'zh-CN');});
+  else if(order!=='默认')rows.sort(function(a,b){
+    var x=yearOf(a),y=yearOf(b);if(!x||!y)return (y?1:0)-(x?1:0);
+    return order==='年份新 → 旧'?y-x:x-y;
+  });
+  var status=(resultActor?'演员 · ':'片名 · ')+resultName+'　'+rows.length+' / '+items.length+' 条片源结果';
+  if(pending)status+='　正在查找…';
+  else if(failures)status+='　'+failures+' 个片源未响应';
+  if(!pending&&!items.length&&resultActor)status+='　未找到匹配的演员表，可试试下方代表作或扩充片库。';
+  msg(status);
+  el('list').textContent='';
+  rows.forEach(function(it){
+    button('list',it.name,function(){openItem(it,this);},[it.year,it.typeName,it.area,it.sourceName,it.remarks].filter(Boolean).join(' · '));
+  });
+  el('actorMore').hidden=!resultActor||pending>0||!hasNext;
+}
+function shortcuts(p){
+  el('films').textContent='';el('filmLabel').hidden=!p||!p.films.length;
+  if(p)p.films.forEach(function(n){button('films',n,function(){searchTitle(n);});});
+}
 function searchTitle(wd){
   if(!sources.length){el('config').hidden=false;el('url').focus();msg('要播放「'+wd+'」，请先添加点播源或订阅。');return;}
-  results=true;busy=false;el('grid').hidden=el('catalog').hidden=true;
-  el('resultsBack').hidden=false;el('resultsBack').focus();window.scrollTo(0,0);
-  serial++;el('config').hidden=true;el('list').textContent='';msg('正在搜索「'+wd+'」…');
+  beginResults(wd,null);shortcuts(null);
   request('search',{wd:wd,sources:sources.slice(0,50),filterAdult:true},function(a){
-    items=a.list||[];msg('找到 '+items.length+' 条结果'+(a.failures&&a.failures.length?' · '+a.failures.length+' 个源未响应':''));
-    learn(items);
-    items.forEach(function(it){
-      button('list',it.name,function(){
-        openItem(it,this);
-      },[it.year,it.remarks,it.sourceName].filter(Boolean).join(' · '));
-    });
+    items=a.list||[];failures=(a.failures||[]).length;
+    learn(items);paint();
     if(items.length)el('list').firstChild.focus();
   });
-};
+}
+function searchActor(n){
+  var p=personMap[plain(n)]||person(n)||{name:n,names:[n],films:[]};
+  if(!sources.length){el('config').hidden=false;el('url').focus();msg('请先添加片源，再查找演员作品。');return;}
+  beginResults(p.name,p);shortcuts(p);
+  items=(credits[plain(p.name)]||[]).filter(function(it){return sources.some(function(s){return s.url===it.sourceUrl;});});
+  actorPage=1;actorBatch=0;loadActor();
+}
+function loadActor(){
+  var p=resultActor,stamp=++actorToken,group=sources.slice(actorBatch,actorBatch+8);
+  var names=p.names.map(plain),page=actorPage,another=false;
+  pending=group.length;hasNext=false;
+  function done(failed){
+    if(stamp!==actorToken)return;
+    if(failed)failures++;
+    pending--;
+    if(pending)return;
+    if(another&&page<5)actorPage++;
+    else{actorBatch+=group.length;actorPage=1;}
+    hasNext=actorBatch<sources.length;
+    paint();
+    if(document.activeElement===el('resultsBack')&&items.length)el('list').firstChild.focus();
+  }
+  paint();
+  group.forEach(function(src){
+    function lookup(castFilter){
+      request('@catalog',{source:src,page:page,actor:p.name,castFilter:castFilter},function(a){
+      if(stamp!==actorToken)return;
+      var matched=false;
+      (a.items||[]).forEach(function(it){
+        if(!castOf(it).some(function(who){return names.indexOf(plain(who))!==-1;}))return;
+        matched=true;
+        if(!items.some(function(x){return x.sourceUrl===it.sourceUrl&&x.vodId===it.vodId;})){
+          credit(it);items.push(it);remember(it.name,it.aliases);
+        }
+      });
+      if(!matched&&!castFilter){lookup(true);return;}
+      if(matched&&a.more)another=true;
+      done(false);
+      },function(){done(true);});
+    }
+    lookup(false);
+  });
+}
+el('actorMore').onclick=function(){if(!pending&&resultActor)loadActor();};
+resetFilters();
+
 el('back').onclick=function(){show('home');if(!results)restore();else if(last)last.focus();};
 function start(i,p){
   var u=eps[i];if(!valid(u)){msg('该播放地址不受支持');return;}
-  show('player');idx=i;proxy=p||/^http:/i.test(u);el('mode').hidden=/^http:/i.test(u);
-  el('next').hidden=i+1>=eps.length;el('play').focus();
+  clearTimeout(seekTimer);seekTimer=null;show('player');idx=i;proxy=p||/^http:/i.test(u);el('mode').hidden=/^http:/i.test(u);
+  el('next').hidden=i+1>=eps.length;v.focus();
   var token=serial;
   msg('正在加载第 '+(i+1)+' 集…');
   v.onerror=function(){if(token===serial)msg('播放失败，请切换线路或返回选择其他片源。');};
-  v.onplaying=function(){msg('第 '+(i+1)+' 集 · '+(proxy?'站内转发':'直连'));};
+  v.onplaying=function(){if(!seekTimer)playInfo();};
   v.src=proxy?'/api/proxy?url='+enc(u):u;
   var task=v.play();if(task&&task.catch)task.catch(function(){if(token===serial&&!v.error)msg('请按播放键开始。');});
 }
-el('play').onclick=function(){if(v.paused)v.play();else v.pause();};
-el('full').onclick=function(){var fn=v.requestFullscreen||v.webkitRequestFullscreen||v.webkitEnterFullscreen;if(fn)fn.call(v);else msg('请使用播放器的全屏按钮');};
+var seekTimer;
+function playInfo(){msg('第 '+(idx+1)+' 集 · '+(proxy?'站内转发':'直连')+'　← / → 跳转 10 秒　↓ 操作栏　↑ 回到视频');}
+function clock(n){var m=Math.floor(n/60),s=Math.floor(n%60);return m+':'+(s<10?'0':'')+s;}
+function seek(delta){
+  var low=0,high=v.duration,now=v.currentTime;
+  if(!isFinite(now))return;
+  if(!isFinite(high)){
+    if(!v.seekable||!v.seekable.length)return;
+    low=v.seekable.start(0);high=v.seekable.end(v.seekable.length-1);
+  }
+  if(!(high>low))return;
+  var to=Math.max(low,Math.min(high,now+delta));
+  try{v.currentTime=to;}catch(ignore){return;}
+  msg((delta<0?'◀  ':'▶  ')+clock(to)+' / '+clock(high));
+  clearTimeout(seekTimer);seekTimer=setTimeout(function(){seekTimer=null;if(screen==='player')playInfo();},1400);
+  return true;
+}
+el('play').onclick=function(){if(v.paused)v.play();else v.pause();v.focus();};
+el('full').onclick=function(){v.focus();var fn=v.requestFullscreen||v.webkitRequestFullscreen||v.webkitEnterFullscreen;if(fn)fn.call(v);else msg('请使用播放器的全屏按钮');};
 el('mode').onclick=function(){start(idx,!proxy);};
 el('next').onclick=function(){if(idx+1<eps.length)start(idx+1,proxy);};
 el('stop').onclick=function(){v.pause();v.onerror=v.onplaying=null;v.removeAttribute('src');v.load();show('detail');el('episodes').children[idx].focus();};
 document.addEventListener('keydown',function(e){
   var k=e.keyCode,t=document.activeElement;
+  if(screen==='player'){
+    var fs=document.fullscreenElement||document.webkitFullscreenElement||v.webkitDisplayingFullscreen;
+    var onVideo=t===v||t===document.body||fs;
+    if((k===37||k===39)&&onVideo){
+      if(seek(k===37?-10:10))e.preventDefault();
+      return;
+    }
+    if(fs)return;
+    if(k===40&&onVideo){e.preventDefault();el('play').focus();return;}
+    if(k===38&&!onVideo){e.preventDefault();v.focus();return;}
+  }
   if(screen==='home'&&!el('search').hidden){
     if(k===27||k===461){e.preventDefault();el('search').hidden=true;el('find').focus();return;}
     if(t===el('kw')&&k===40){
@@ -591,7 +835,7 @@ document.addEventListener('keydown',function(e){
     if(score<min){min=score;best=n;}
   }
   if(best){e.preventDefault();best.focus();if(best.className==='poster')photos();}
-});
+},true);
 boot();
 })();
 </script></body></html>`;
