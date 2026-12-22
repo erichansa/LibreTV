@@ -24,6 +24,8 @@ import { SiteFooter } from '@/components/site-footer';
  */
 /** 搜索结果分批渲染的批大小：一次挂载上千张卡片会明显掉帧 */
 const RESULT_PAGE_SIZE = 60;
+const resultKey=(query:string,actor:boolean)=>'libretv.results.v1.'+JSON.stringify([query,actor]);
+type ResultPosition={key:string;filters:typeof emptyFilters;count:number;y:number;name:string;year?:string;offset:number};
 
 export default function HomePage() {
   return (
@@ -54,7 +56,7 @@ function HomeContent() {
 
   // URL 驱动搜索：?s= 变化时回填输入框
   useEffect(() => {
-    if (urlQuery) setInput(urlQuery);
+    setInput(urlQuery);
   }, [urlQuery]);
 
   // 源名回显：失败/停用提示里显示友好名称而非裸 key
@@ -149,12 +151,20 @@ function HomeContent() {
     }
   }, [metadata]);
   useEffect(() => {
-    const dismiss = (e:PointerEvent) => { if (!wrapper.current?.contains(e.target as Node)) setOpen(false); };
+    // Safari can blur the input with a null relatedTarget before a suggestion click.
+    // Only dismiss on a real outside interaction, never on a transient blur.
+    const dismiss = (e:Event) => {
+      if (e.target !== document.body && !wrapper.current?.contains(e.target as Node)) setOpen(false);
+    };
     document.addEventListener('pointerdown', dismiss);
-    return () => document.removeEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+    };
   }, []);
   useEffect(() => {
-    setActorMode(actorQuery); setActive(-1); setOpen(false); setFilters(emptyFilters); setStreamedOutcomes([]);
+    setActorMode(actorQuery); setActive(-1); setOpen(false); setStreamedOutcomes([]);
   }, [actorQuery,urlQuery]);
   async function expandIndex(silent = false) {
     const sources = selectedSources.filter(s => !s.isAdult);
@@ -196,6 +206,7 @@ function HomeContent() {
     enabled: Boolean(urlQuery) && selectedSources.length > 0,
     // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 60s 结果缓存兜底）
     staleTime: 300_000,
+    gcTime: 4*60*60*1000,
   });
 
   // 最近搜索改为搜索框下拉（聚焦展开、按输入过滤），不再常驻首屏
@@ -212,12 +223,15 @@ function HomeContent() {
       inputRef.current?.focus();
       return;
     }
+    setInput(query); setActorMode(byActor); setActive(-1); setOpen(false); searchHistory.close();
+    inputRef.current?.blur();
     if (selectedSources.length === 0) {
       toast('请先在设置中添加并勾选点播源', 'warning');
       return;
     }
-    setFilters(emptyFilters);setInput(query); setActorMode(byActor); setActive(-1); setOpen(false); searchHistory.close();
-    router.push('/?s=' + encodeURIComponent(query) + (byActor ? '&by=actor' : ''), { scroll: false });
+    setFilters(emptyFilters);setVisibleCount(RESULT_PAGE_SIZE);
+    try {sessionStorage.removeItem(resultKey(query,byActor));}catch { /* Storage is optional. */ }
+    router.push('/?s=' + encodeURIComponent(query) + (byActor ? '&by=actor' : ''), { scroll: true });
     if (!byActor) searchHistory.record(query);
   };
 
@@ -256,7 +270,39 @@ function HomeContent() {
   // 分批渲染：新一次搜索（groups 变化）时重置回首批
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
   const visibleGroups = useMemo(() => groups.slice(0, visibleCount), [groups, visibleCount]);
-  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [groups]);
+  const [returnTo,setReturnTo]=useState<ResultPosition|null>(null);
+  const grid=useRef<HTMLDivElement>(null);
+  const key=resultKey(urlQuery,actorQuery);
+  useEffect(()=>{
+    let saved:ResultPosition|null=null;
+    try {
+      const row=JSON.parse(sessionStorage.getItem(key)||'null');
+      if(row?.key===key && row.filters && Number.isFinite(row.y) && Number.isInteger(row.count))saved=row;
+    } catch { /* No saved position. */ }
+    setFilters(saved?.filters??emptyFilters);
+    setVisibleCount(saved?.count??RESULT_PAGE_SIZE);
+    setReturnTo(saved);
+  },[key]);
+  useEffect(()=>{
+    if(!returnTo || returnTo.key!==key || !searchQuery.data || !visibleGroups.length)return;
+    const i=visibleGroups.findIndex(g=>g.name===returnTo.name && g.year===returnTo.year);
+    let frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>{
+        const card=grid.current?.children[i];
+        const y=card?window.scrollY+card.getBoundingClientRect().top-returnTo.offset:returnTo.y;
+        window.scrollTo({top:Math.max(0,y),behavior:'instant'});
+        try { sessionStorage.removeItem(key); } catch { /* Optional. */ }
+        setReturnTo(null);
+      });
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[returnTo,key,searchQuery.data,visibleGroups]);
+  function saveResult(index:number){
+    const group=visibleGroups[index];
+    const pos:ResultPosition={key,filters,count:visibleCount,y:window.scrollY,name:group.name,year:group.year,
+      offset:grid.current?.children[index]?.getBoundingClientRect().top??0};
+    try { sessionStorage.setItem(key,JSON.stringify(pos)); } catch { /* Optional. */ }
+  }
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -284,9 +330,7 @@ function HomeContent() {
           )}
           {urlQuery && <h1 className="sr-only">LibreTV 视频搜索</h1>}
           {/* 定位容器比胶囊宽一圈：浮层按它的宽度对齐，接缝处不会与胶囊边框错位 1px */}
-          <div ref={wrapper} className="relative w-full max-w-2xl" onBlur={e=>{
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOpen(false);
-          }}>
+          <div ref={wrapper} className="relative w-full max-w-2xl">
           <div className="flex items-center gap-1 mb-2 text-sm">
             {['片名','演员'].map((label,i) => (
               <button type="button" key={label} aria-pressed={actorMode===(i===1)}
@@ -327,7 +371,7 @@ function HomeContent() {
               >
                 <input
                   ref={inputRef}
-                  className="flex-1 min-w-0 pr-2 bg-transparent text-sm text-content placeholder:text-faint focus:outline-none"
+                  className="flex-1 min-w-0 pr-2 bg-transparent text-base sm:text-sm text-content placeholder:text-faint focus:outline-none"
                   placeholder={actorMode?'演员姓名、首字母或英文名，如 ldh、Jackie':'片名、拼音首字母或英文，如 lldq、bat'}
                   autoComplete="off" spellCheck={false}
                   value={input}
@@ -401,6 +445,7 @@ function HomeContent() {
                   const selected=highlighted===i;
                   return <button key={i} id={'suggest-'+i} type="button" role="option" aria-selected={selected}
                     className={cn('w-full flex items-center justify-between gap-3 px-3 py-2 text-left rounded-lg hover:bg-hover',selected?'bg-accent/15 text-accent':'text-content')}
+                    onMouseDown={e=>e.preventDefault()}
                     onClick={()=>runSearch(name,actorMode)}>
                     <span className="truncate">{literal?'按原文搜「'+name+'」':name}</span>
                     <span className="shrink-0 text-xs text-muted">{literal?'Shift + Enter':actorMode?'演员':'片名'}</span>
@@ -497,13 +542,13 @@ function HomeContent() {
               <EmptyState icon="search" title="没有符合筛选条件的影片" description="请重置筛选或选择其他条件" />
             ) : list.length > 0 ? (
               <>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
-                  {visibleGroups.map((group) => (
+                <div ref={grid} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
+                  {visibleGroups.map((group,index) => (
                     <AggregatedCard
                       key={group.key}
                       group={group}
                       sources={selectedSources}
-                      onOpen={(item) => setDetailItem(item)}
+                      onOpen={(item) => {saveResult(index);setDetailItem(item);}}
                     />
                   ))}
                 </div>

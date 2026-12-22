@@ -16,7 +16,74 @@ const CHANNELS = { movie:'电影', tv:'电视剧', cms:'片源更新', 'hot-list
 type Channel = keyof typeof CHANNELS;
 type Sort = keyof typeof SORTS;
 type Feed = { items: DoubanItem[]; more: boolean };
-type Pick = (title: string) => void;
+type PickTitle = (title: string) => void;
+
+type Mark = {
+  channel:Channel; sort:Sort; tag:string; sourceKey:string;
+  id:string; offset:number; y:number; pages:number;
+  weekday?:number|'all'; listId?:string;
+};
+const bookmarkKey='libretv.home.poster.v1';
+let memoryMark:Mark|null=null;
+function saveMark(mark:Mark|null){
+  memoryMark=mark;
+  try {
+    if(mark) sessionStorage.setItem(bookmarkKey,JSON.stringify(mark));
+    else sessionStorage.removeItem(bookmarkKey);
+  } catch { /* Memory still works with website storage disabled. */ }
+}
+function readMark():Mark|null{
+  try {
+    const m=memoryMark || JSON.parse(sessionStorage.getItem(bookmarkKey)||'null');
+    if(m && Object.hasOwn(CHANNELS,m.channel) && Object.hasOwn(SORTS,m.sort) &&
+      typeof m.tag==='string' && typeof m.id==='string' && Number.isFinite(m.offset) &&
+      Number.isFinite(m.y) && Number.isInteger(m.pages) && m.pages>0 && m.pages<=1000) return m;
+  } catch { /* Ignore stale browser data. */ }
+  return null;
+}
+type LocationProps={
+  resume:Mark|null;
+  pick:(title:string,position:Pick<Mark,'id'|'offset'|'pages'|'y'|'weekday'|'listId'>)=>void;
+};
+function PosterGrid({items,position,pick}:{
+  items:DoubanItem[];position:{pages:number;weekday?:number|'all';listId?:string};pick:LocationProps['pick'];
+}){
+  const grid=useRef<HTMLDivElement>(null);
+  return (
+    <div ref={grid} data-poster-grid className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
+      {items.map((item,i)=><DoubanCard key={itemKey(item)} item={item} onClick={()=>{
+        const offset=grid.current?.children[i]?.getBoundingClientRect().top??0;
+        pick(item.title,{...position,id:itemKey(item),offset,y:window.scrollY});
+      }}/>)}
+    </div>
+  );
+}
+
+// Wait for both React and the router to finish laying out the restored row.
+function useReturnToPoster(mark:Mark|null,items:DoubanItem[],ready:boolean){
+  const done=useRef(false);
+  useEffect(()=>{
+    if(!mark||done.current||!ready||!items.length)return;
+    const index=items.findIndex(item=>itemKey(item)===mark.id);
+    let frame=0;
+    const stop=()=>{done.current=true;cancelAnimationFrame(frame);saveMark(null);};
+    frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>{
+        const card=document.querySelector('[data-poster-grid]')?.children[index];
+        const target=card?window.scrollY+card.getBoundingClientRect().top-mark.offset:mark.y;
+        window.scrollTo({top:Math.max(0,target),behavior:'instant'});
+        stop();
+      });
+    });
+    window.addEventListener('wheel',stop,{once:true});
+    window.addEventListener('touchstart',stop,{once:true});
+    return ()=>{
+      cancelAnimationFrame(frame);
+      window.removeEventListener('wheel',stop);
+      window.removeEventListener('touchstart',stop);
+    };
+  },[mark,items,ready]);
+}
 
 function itemKey(item: DoubanItem) {
   return String(item.id || item.title);
@@ -54,17 +121,29 @@ async function fetchPage(type: 'movie'|'tv'|'cms', tag:string, sort:Sort, source
   }
 }
 
-export function RecommendSection({onPick,sources=[]}:{onPick:Pick; sources?:SourceConfig[]}) {
+export function RecommendSection({onPick,sources=[]}:{onPick:PickTitle; sources?:SourceConfig[]}) {
   const enabled = useAppStore(s=>s.doubanEnabled);
   const preferred = useAppStore(s=>s.recommendSource);
+  const [resume,setResume] = useState<Mark|null|undefined>(undefined);
   const [channel, setChannel] = useState<Channel>('movie');
   const [sort,setSort] = useState<Sort>('recommend');
   const [tag,setTag] = useState('热门');
   const [sourceKey,setSourceKey] = useState('');
+  useEffect(()=>{
+    const m=readMark();
+    if(m){setChannel(m.channel);setSort(m.sort);setTag(m.tag);setSourceKey(m.sourceKey);}
+    setResume(m);
+  },[]);
   const available = sources.filter(s=>!s.isAdult);
   const source = available.find(s=>s.key===sourceKey) ?? available[0];
   const channels: Channel[] = ['movie','tv','cms',...(preferred==='bangumi'?['bangumi','hot-list'] as const:['hot-list','bangumi'] as const)];
   if (!enabled) return null;
+  if (resume===undefined) return <GridSkeleton/>;
+  const pick:LocationProps['pick']=(title,position)=>{
+    saveMark({channel,tag,sort,sourceKey:source?.key??'',...position});
+    onPick(title);
+  };
+  const cancelResume=()=>{setResume(null);saveMark(null);};
   const tags = channel==='movie'?MOVIE_TAGS:TV_TAGS;
   return (
     <section aria-label="影视推荐">
@@ -72,36 +151,36 @@ export function RecommendSection({onPick,sources=[]}:{onPick:Pick; sources?:Sour
         <div className="flex flex-wrap gap-1">
           {channels.map(id=>(
             <TypeButton key={id} active={id===channel} onClick={()=>{
-              if(channel!==id){setChannel(id);setTag('热门');}
+              if(channel!==id){cancelResume();setChannel(id);setTag('热门');}
             }}>{CHANNELS[id]}</TypeButton>
           ))}
         </div>
         {(channel==='movie'||channel==='tv') && (
           <div className="flex bg-chip rounded-lg p-1" role="group" aria-label="片库排序">
             {(Object.keys(SORTS) as Sort[]).map(id=>(
-              <TypeButton key={id} active={sort===id} onClick={()=>setSort(id)}>{SORTS[id]}</TypeButton>
+              <TypeButton key={id} active={sort===id} onClick={()=>{cancelResume();setSort(id);}}>{SORTS[id]}</TypeButton>
             ))}
           </div>
         )}
       </div>
-      {channel==='hot-list'?<HotListView onPick={onPick}/>:channel==='bangumi'?<BangumiView onPick={onPick}/>:(
+      {channel==='hot-list'?<HotListView resume={resume} pick={pick}/>:channel==='bangumi'?<BangumiView resume={resume} pick={pick}/>:(
         <>
           {channel==='cms'?(
             <div className="mb-4">
-              {source ? <select aria-label="选择片源" value={source.key} onChange={e=>setSourceKey(e.target.value)}
+              {source ? <select aria-label="选择片源" value={source.key} onChange={e=>{cancelResume();setSourceKey(e.target.value);}}
                 className="text-sm max-w-full rounded-lg bg-chip text-content border border-line py-2 px-3">
                 {available.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}
               </select> : <p className="text-muted text-sm">请先在设置中勾选可用的点播源。</p>}
             </div>
           ):(
             <div className="flex flex-wrap gap-1.5 mb-4" role="group" aria-label="片库分类">
-              {tags.map(t=><ChipButton key={t} active={t===tag} onClick={()=>setTag(t)}>{t==='热门'?'全部':t}</ChipButton>)}
+              {tags.map(t=><ChipButton key={t} active={t===tag} onClick={()=>{cancelResume();setTag(t);}}>{t==='热门'?'全部':t}</ChipButton>)}
             </div>
           )}
           {(channel!=='cms'||source)&&<PosterFeed type={channel} tag={tag} sort={sort}
-            source={channel==='cms'?source:undefined} onPick={onPick}
+            source={channel==='cms'?source:undefined} pick={pick} resume={resume}
             key={JSON.stringify([channel,tag,sort,channel==='cms'?source?.key:null])}
-            alternate={()=>{setChannel(channel==='cms'?'movie':source?'cms':'hot-list');setTag('热门');setSort('recommend');}}
+            alternate={()=>{cancelResume();setChannel(channel==='cms'?'movie':source?'cms':'hot-list');setTag('热门');setSort('recommend');}}
             alternateName={channel==='cms'?'电影':source?'片源更新':'影视周榜'} />}
         </>
       )}
@@ -109,8 +188,8 @@ export function RecommendSection({onPick,sources=[]}:{onPick:Pick; sources?:Sour
   );
 }
 
-function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
-  type:'movie'|'tv'|'cms';tag:string;sort:Sort;source?:SourceConfig;onPick:Pick;alternate:()=>void;alternateName:string;
+function PosterFeed({type,tag,sort,source,pick,resume,alternate,alternateName}:LocationProps & {
+  type:'movie'|'tv'|'cms';tag:string;sort:Sort;source?:SourceConfig;alternate:()=>void;alternateName:string;
 }) {
   const moreRef=useRef<HTMLDivElement>(null);
   const query=useInfiniteQuery({
@@ -119,12 +198,21 @@ function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
     queryFn:({signal,pageParam})=>fetchPage(type,tag,sort,source,pageParam,signal),
     getNextPageParam:nextPage,
     staleTime:300000,
+    gcTime:4*60*60*1000,
+    refetchOnMount:resume?false:true,
     refetchOnWindowFocus:false,
     retry:1,
   });
   const {hasNextPage,fetchNextPage,isFetching,isError}=query;
   const items=useMemo(()=>combine(query.data?.pages||[]),[query.data]);
+  const pages=query.data?.pages.length??0;
+  const waiting=!!resume && pages<resume.pages && !!hasNextPage && !isError;
+  useReturnToPoster(resume,items,!waiting);
   useEffect(()=>{
+    if(waiting && !isFetching)void fetchNextPage({cancelRefetch:false});
+  },[waiting,isFetching,fetchNextPage,pages]);
+  useEffect(()=>{
+    if(waiting)return;
     const target=moreRef.current;
     if (!target || !hasNextPage || isFetching || isError) return;
     let live=true;
@@ -140,7 +228,7 @@ function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
     },{rootMargin:'0px 0px 450px 0px'});
     observer.observe(target);
     return ()=>{live=false;observer.disconnect();};
-  },[hasNextPage,fetchNextPage,isFetching,isError,items.length]);
+  },[hasNextPage,fetchNextPage,isFetching,isError,items.length,waiting]);
 
   if(query.isPending)return <GridSkeleton/>;
   if(!items.length)return (
@@ -152,9 +240,7 @@ function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
   );
   return (
     <>
-      <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
-        {items.map(item=><DoubanCard key={itemKey(item)} item={item} onClick={()=>onPick(item.title)}/>)}
-      </div>
+      <PosterGrid items={items} pick={pick} position={{pages}}/>
       <div ref={moreRef} className="flex items-center justify-center py-6 text-sm text-muted" aria-live="polite">
         {isFetching?'正在加载更多影片…':isError?(
           <button className="btn-ghost btn-sm" onClick={()=>void (query.isFetchNextPageError?fetchNextPage():query.refetch())}>加载失败，点击重试</button>
@@ -167,8 +253,8 @@ function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
 }
 
 /** Bangumi 每日放送：星期筛选，一次拉全量无分页 */
-function BangumiView({ onPick }: { onPick: (title: string) => void }) {
-  const [weekday, setWeekday] = useState<number | 'all'>('all');
+function BangumiView({ pick,resume }:LocationProps) {
+  const [weekday, setWeekday] = useState<number | 'all'>(resume?.weekday??'all');
 
   const query = useQuery({
     queryKey: ['bangumi-calendar'],
@@ -182,6 +268,7 @@ function BangumiView({ onPick }: { onPick: (title: string) => void }) {
       : (query.data.days.find((d) => d.weekday === weekday)?.items ?? []);
   }
 
+  useReturnToPoster(resume,items,!query.isFetching);
   return (
     <section aria-label="新番放送推荐">
       <div className="flex flex-wrap gap-1.5 mb-4">
@@ -200,11 +287,7 @@ function BangumiView({ onPick }: { onPick: (title: string) => void }) {
       ) : query.isLoading ? (
         <GridSkeleton />
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
-          {items.map((item) => (
-            <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
-          ))}
-        </div>
+        <PosterGrid items={items} pick={pick} position={{pages:1,weekday}}/>
       )}
     </section>
   );
@@ -220,8 +303,8 @@ const HOT_LISTS = [
 ];
 
 /** 影视热榜（60s API）：豆瓣五个周榜 + 百度热播剧，chips 切换 */
-function HotListView({ onPick }: { onPick: (title: string) => void }) {
-  const [listId, setListId] = useState(HOT_LISTS[0].id);
+function HotListView({pick,resume}:LocationProps) {
+  const [listId, setListId] = useState(resume?.listId??HOT_LISTS[0].id);
 
   const query = useQuery({
     queryKey: ['hot-list', listId],
@@ -230,6 +313,7 @@ function HotListView({ onPick }: { onPick: (title: string) => void }) {
 
   const items = query.data?.items ?? [];
 
+  useReturnToPoster(resume,items,!query.isFetching);
   return (
     <section aria-label="影视榜单推荐">
       <div className="flex flex-wrap gap-1.5 mb-4">
@@ -245,11 +329,7 @@ function HotListView({ onPick }: { onPick: (title: string) => void }) {
       ) : query.isLoading ? (
         <GridSkeleton />
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
-          {items.map((item) => (
-            <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
-          ))}
-        </div>
+        <PosterGrid items={items} pick={pick} position={{pages:1,listId}}/>
       )}
     </section>
   );
