@@ -133,9 +133,9 @@ function HomeContent() {
     } catch { /* Optional local cache. */ }
     const cache = queryClient.getQueryCache();
     function collect(key:unknown, data:unknown) {
-      if (!data || !['douban','hot-list','bangumi-calendar'].includes(String(key))) return;
-      const d = data as {items?:{title:string}[]; days?:{items:{title:string}[]}[]};
-      const titles = d.items || d.days?.flatMap(day => day.items) || [];
+      if (!data || !['douban','hot-list','bangumi-calendar','home-feed'].includes(String(key))) return;
+      const d = data as {pages?:{items:{title:string}[]}[]; items?:{title:string}[]; days?:{items:{title:string}[]}[]};
+      const titles = d.items || d.days?.flatMap(day => day.items) || d.pages?.slice(-1)[0]?.items || [];
       if (titles.length) learn(titles.map(t => ({ name:t.title })));
     }
     cache.getAll().forEach(q => collect(q.queryKey[0], q.state.data));
@@ -534,6 +534,7 @@ function HomeContent() {
         {/* 首页推荐（有搜索时隐藏） */}
         {!urlQuery && (
           <RecommendSection
+            sources={selectedSources}
             onPick={(title) => {
               setInput(title);
               runSearch(title);

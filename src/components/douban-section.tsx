@@ -1,95 +1,168 @@
 'use client';
 
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { useAppStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
-import type { DoubanItem } from '@/lib/types';
+import type { DoubanItem, SourceConfig } from '@/lib/types';
 import { DoubanCard } from './video-card';
 
-const MOVIE_TAGS = ['热门', '最新', '经典', '豆瓣高分', '冷门佳片', '华语', '欧美', '韩国', '日本', '动画'];
-const TV_TAGS = ['热门', '美剧', '英剧', '韩剧', '日剧', '国产剧', '港剧', '日本动画', '综艺', '纪录片'];
+const MOVIE_TAGS = ['热门', '经典', '豆瓣高分', '冷门佳片', '华语', '欧美', '韩国', '日本', '动作', '喜剧', '爱情', '科幻', '悬疑', '动画', '纪录片'];
+const TV_TAGS = ['热门', '国产剧', '美剧', '英剧', '韩剧', '日剧', '港剧', '日本动画', '综艺', '纪录片'];
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const SORTS = { recommend:'热门', time:'最新', rank:'高分' } as const;
+const CHANNELS = { movie:'电影', tv:'电视剧', cms:'片源更新', 'hot-list':'影视周榜', bangumi:'新番放送' } as const;
+type Channel = keyof typeof CHANNELS;
+type Sort = keyof typeof SORTS;
+type Feed = { items: DoubanItem[]; more: boolean };
+type Pick = (title: string) => void;
 
-/** 首页推荐区：数据源由设置决定（豆瓣热门 / Bangumi 新番放送 / 影视热榜），二选一展示 */
-export function RecommendSection({ onPick }: { onPick: (title: string) => void }) {
-  const doubanEnabled = useAppStore((s) => s.doubanEnabled);
-  const recommendSource = useAppStore((s) => s.recommendSource);
-
-  if (!doubanEnabled) return null;
-  if (recommendSource === 'bangumi') return <BangumiView onPick={onPick} />;
-  if (recommendSource === 'hot-list') return <HotListView onPick={onPick} />;
-  return <DoubanView onPick={onPick} />;
+function itemKey(item: DoubanItem) {
+  return String(item.id || item.title);
+}
+function combine(pages: Feed[]) {
+  const unique = new Map<string, DoubanItem>();
+  for (const page of pages) {
+    for (const item of page.items) {
+      if (item.title && !unique.has(itemKey(item))) unique.set(itemKey(item), item);
+    }
+  }
+  return Array.from(unique.values());
+}
+function nextPage(last: Feed, pages: Feed[]) {
+  if (!last.more || !last.items.length || pages.length >= 1000) return undefined;
+  // Some providers ignore the page offset and keep returning page one.
+  const prior = new Set(pages.slice(0,-1).flatMap(page => page.items.map(itemKey)));
+  return last.items.some(item => item.title && !prior.has(itemKey(item))) ? pages.length+1 : undefined;
 }
 
-/**
- * 豆瓣推荐：影视切换 + 标签筛选。
- * 一次性渲染全部条目：数据本就一次拉全（50 条），卡片图片又是 lazy 加载，
- * 视口外的图不会请求，因此不需要「加载更多」这类本地切片分页来打断浏览。
- */
-function DoubanView({ onPick }: { onPick: (title: string) => void }) {
-  const [type, setType] = useState<'movie' | 'tv'>('movie');
-  const [tag, setTag] = useState('热门');
+async function fetchPage(type: 'movie'|'tv'|'cms', tag:string, sort:Sort, source:SourceConfig|undefined, page:number, signal:AbortSignal):Promise<Feed> {
+  try {
+    const response = await fetch('/LG', {
+      method:'POST', headers:{'Content-Type':'application/json'}, signal,
+      body:JSON.stringify({type,tag,sort,page,source}),
+    });
+    if (!response.ok) throw new Error('片单加载失败');
+    const data = await response.json() as Feed;
+    if (!Array.isArray(data.items)) throw new Error('无效片单');
+    return {more:data.more,items:data.items.map(({id,title,cover,rating})=>({id,title,cover:cover||'',rating}))};
+  } catch (error) {
+    if (signal.aborted || type==='cms' || sort!=='recommend') throw error;
+    const fallback = await api.douban(type,tag,(page-1)*20,20,signal);
+    return {items:fallback.items,more:fallback.items.length===20};
+  }
+}
 
-  const query = useQuery({
-    queryKey: ['douban', type, tag],
-    queryFn: ({ signal }) => api.douban(type, tag, 0, 50, signal),
-  });
-
-  const tags = type === 'movie' ? MOVIE_TAGS : TV_TAGS;
-  const items = query.data?.items ?? [];
-
-  const switchType = (t: 'movie' | 'tv') => {
-    if (t === type) return;
-    setType(t);
-    setTag('热门');
-  };
-
+export function RecommendSection({onPick,sources=[]}:{onPick:Pick; sources?:SourceConfig[]}) {
+  const enabled = useAppStore(s=>s.doubanEnabled);
+  const preferred = useAppStore(s=>s.recommendSource);
+  const [channel, setChannel] = useState<Channel>('movie');
+  const [sort,setSort] = useState<Sort>('recommend');
+  const [tag,setTag] = useState('热门');
+  const [sourceKey,setSourceKey] = useState('');
+  const available = sources.filter(s=>!s.isAdult);
+  const source = available.find(s=>s.key===sourceKey) ?? available[0];
+  const channels: Channel[] = ['movie','tv','cms',...(preferred==='bangumi'?['bangumi','hot-list'] as const:['hot-list','bangumi'] as const)];
+  if (!enabled) return null;
+  const tags = channel==='movie'?MOVIE_TAGS:TV_TAGS;
   return (
     <section aria-label="影视推荐">
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2">
-          <div className="flex bg-chip rounded-lg p-0.5">
-            <TypeButton active={type === 'movie'} onClick={() => switchType('movie')}>
-              电影
-            </TypeButton>
-            <TypeButton active={type === 'tv'} onClick={() => switchType('tv')}>
-              剧集
-            </TypeButton>
-          </div>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap gap-1.5 mb-4">
-        {tags.map((t) => (
-          <button
-            key={t}
-            className={cn(
-              'px-2.5 py-1 rounded-full text-xs transition-colors',
-              t === tag ? 'bg-accent text-on-accent' : 'bg-chip text-muted hover:text-content hover:bg-hover'
-            )}
-            onClick={() => setTag(t)}
-          >
-            {t}
-          </button>
-        ))}
-      </div>
-
-      {query.isError ? (
-        <p className="text-center text-sm text-faint py-8">推荐内容加载失败，可稍后重试或在设置中关闭</p>
-      ) : query.isLoading ? (
-        <GridSkeleton />
-      ) : items.length === 0 ? (
-        <p className="text-center text-sm text-faint py-8">该分类暂无推荐内容</p>
-      ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
-          {items.map((item) => (
-            <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
+      <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+        <div className="flex flex-wrap gap-1">
+          {channels.map(id=>(
+            <TypeButton key={id} active={id===channel} onClick={()=>{
+              if(channel!==id){setChannel(id);setTag('热门');}
+            }}>{CHANNELS[id]}</TypeButton>
           ))}
         </div>
+        {(channel==='movie'||channel==='tv') && (
+          <div className="flex bg-chip rounded-lg p-1" role="group" aria-label="片库排序">
+            {(Object.keys(SORTS) as Sort[]).map(id=>(
+              <TypeButton key={id} active={sort===id} onClick={()=>setSort(id)}>{SORTS[id]}</TypeButton>
+            ))}
+          </div>
+        )}
+      </div>
+      {channel==='hot-list'?<HotListView onPick={onPick}/>:channel==='bangumi'?<BangumiView onPick={onPick}/>:(
+        <>
+          {channel==='cms'?(
+            <div className="mb-4">
+              {source ? <select aria-label="选择片源" value={source.key} onChange={e=>setSourceKey(e.target.value)}
+                className="text-sm max-w-full rounded-lg bg-chip text-content border border-line py-2 px-3">
+                {available.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}
+              </select> : <p className="text-muted text-sm">请先在设置中勾选可用的点播源。</p>}
+            </div>
+          ):(
+            <div className="flex flex-wrap gap-1.5 mb-4" role="group" aria-label="片库分类">
+              {tags.map(t=><ChipButton key={t} active={t===tag} onClick={()=>setTag(t)}>{t==='热门'?'全部':t}</ChipButton>)}
+            </div>
+          )}
+          {(channel!=='cms'||source)&&<PosterFeed type={channel} tag={tag} sort={sort}
+            source={channel==='cms'?source:undefined} onPick={onPick}
+            key={JSON.stringify([channel,tag,sort,channel==='cms'?source?.key:null])}
+            alternate={()=>{setChannel(channel==='cms'?'movie':source?'cms':'hot-list');setTag('热门');setSort('recommend');}}
+            alternateName={channel==='cms'?'电影':source?'片源更新':'影视周榜'} />}
+        </>
       )}
     </section>
+  );
+}
+
+function PosterFeed({type,tag,sort,source,onPick,alternate,alternateName}:{
+  type:'movie'|'tv'|'cms';tag:string;sort:Sort;source?:SourceConfig;onPick:Pick;alternate:()=>void;alternateName:string;
+}) {
+  const moreRef=useRef<HTMLDivElement>(null);
+  const query=useInfiniteQuery({
+    queryKey:['home-feed',type,tag,sort,source?.key,source?.url],
+    initialPageParam:1,
+    queryFn:({signal,pageParam})=>fetchPage(type,tag,sort,source,pageParam,signal),
+    getNextPageParam:nextPage,
+    staleTime:300000,
+    refetchOnWindowFocus:false,
+    retry:1,
+  });
+  const {hasNextPage,fetchNextPage,isFetching,isError}=query;
+  const items=useMemo(()=>combine(query.data?.pages||[]),[query.data]);
+  useEffect(()=>{
+    const target=moreRef.current;
+    if (!target || !hasNextPage || isFetching || isError) return;
+    let live=true;
+    const load=()=>{if(live){live=false;void fetchNextPage({cancelRefetch:false});}};
+    if(typeof IntersectionObserver==='undefined'){
+      const check=()=>{if(target.getBoundingClientRect().top<=window.innerHeight+450)load();};
+      window.addEventListener('scroll',check,{passive:true});
+      check();
+      return ()=>{live=false;window.removeEventListener('scroll',check);};
+    }
+    const observer=new IntersectionObserver(entries=>{
+      if(entries.some(entry=>entry.isIntersecting))load();
+    },{rootMargin:'0px 0px 450px 0px'});
+    observer.observe(target);
+    return ()=>{live=false;observer.disconnect();};
+  },[hasNextPage,fetchNextPage,isFetching,isError,items.length]);
+
+  if(query.isPending)return <GridSkeleton/>;
+  if(!items.length)return (
+    <div className="text-center text-sm text-muted py-8">
+      <p className="mb-3">{isError?'片单暂时无法加载':'当前分类暂无影片'}</p>
+      <button className="btn-ghost btn-sm" onClick={()=>void query.refetch()}>重新加载</button>
+      <button className="btn-ghost btn-sm" onClick={alternate}>查看{alternateName}</button>
+    </div>
+  );
+  return (
+    <>
+      <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
+        {items.map(item=><DoubanCard key={itemKey(item)} item={item} onClick={()=>onPick(item.title)}/>)}
+      </div>
+      <div ref={moreRef} className="flex items-center justify-center py-6 text-sm text-muted" aria-live="polite">
+        {isFetching?'正在加载更多影片…':isError?(
+          <button className="btn-ghost btn-sm" onClick={()=>void (query.isFetchNextPageError?fetchNextPage():query.refetch())}>加载失败，点击重试</button>
+        ):hasNextPage?(
+          <button className="btn-ghost btn-sm" onClick={()=>void fetchNextPage({cancelRefetch:false})}>加载更多 ↓</button>
+        ):'已显示全部 '+items.length+' 部'}
+      </div>
+    </>
   );
 }
 
@@ -203,6 +276,7 @@ function ChipButton({ active, onClick, children }: { active: boolean; onClick: (
         active ? 'bg-accent text-on-accent' : 'bg-chip text-muted hover:text-content hover:bg-hover'
       )}
       onClick={onClick}
+      aria-pressed={active}
     >
       {children}
     </button>
