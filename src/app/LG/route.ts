@@ -1,3 +1,55 @@
+import { guardRequest } from '@/lib/api-guard';
+import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
+import { cmsRequestHeaders, filterAdultResults, parseSearchList } from '@/lib/cms-parser';
+import { checkUpstreamAllowed } from '@/lib/ssrf';
+import { NextResponse } from 'next/server';
+
+// Reuse the site's session and upstream checks. No credentials in the client.
+export async function POST(req: Request) {
+  const denied = guardRequest(req);
+  if (denied) return denied;
+  try {
+    const { source, page: num, type, tag, sort } = await req.json();
+    if (!Number.isInteger(num) || num < 1 || num > 1000) return new Response(null,{status:400});
+    if (source) {
+      if (typeof source.url !== 'string' || source.isAdult || !(await checkUpstreamAllowed(source.url)).ok)
+        return NextResponse.json({error:'片源不可用'}, {status:400});
+      const api = new URL(source.url);
+      api.searchParams.set('ac','videolist');
+      api.searchParams.set('pg',String(num));
+      const response = await fetchUpstream(api.href,{headers:cmsRequestHeaders(),timeoutMs:6500,retries:0});
+      if (!response.ok) throw Error();
+      const raw = await response.json();
+      const items = filterAdultResults(parseSearchList(raw,source),true).map(it=>({
+        title:it.name,cover:it.pic,rating:'',note:it.remarks||it.year,id:it.vodId
+      }));
+      return NextResponse.json({items,more:raw.pagecount ? num < Number(raw.pagecount) : items.length>0});
+    }
+    const query = new URLSearchParams({
+      type:type==='tv'?'tv':'movie',tag:String(tag||'热门').slice(0,20),
+      sort:sort==='time'?'time':sort==='rank'?'rank':'recommend',
+      page_limit:'20',page_start:String((num-1)*20)
+    });
+    const key='lg:catalog:'+query.toString();
+    const cached=getCache<unknown[]>(key);
+    if(cached) return NextResponse.json({items:cached,more:cached.length===20});
+    const res=await fetchUpstream('https://movie.douban.com/j/search_subjects?'+query.toString(),{
+      headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',Referer:'https://movie.douban.com/'},
+      timeoutMs:6000,retries:0
+    });
+    if(!res.ok) throw Error();
+    const result=await res.json();
+    if(!Array.isArray(result.subjects)) throw Error();
+    const items=result.subjects.map((s:{title:string;cover:string;rate:string;id:string})=>({
+      title:s.title,cover:s.cover,rating:s.rate,id:s.id
+    }));
+    if(items.length) setCache(key,items,600000);
+    return NextResponse.json({items,more:items.length===20});
+  } catch {
+    return NextResponse.json({error:'片单暂时无法加载'}, {status:502});
+  }
+}
+
 // Standalone document for webOS 4.x. No Next client runtime or external scripts.
 export function GET() {
   return new Response(page, { headers: {
@@ -30,19 +82,50 @@ button:focus{background:#fff;color:#0b1528}
 video{width:100%;height:62vh;background:black}
 [hidden]{display:none!important}
 @media(max-width:850px){body{font-size:18px}#list button,input{width:96%}small{font-size:15px}}
+body{padding:2% 4%;font-size:1.55vw;background-color:#080e19}
+header{margin-bottom:1vw;padding-bottom:1vw;font-size:2.2vw}
+header small{font-size:1.25vw}
+button,input{font-size:1.5vw;padding:.55vw 1.15vw;margin:.35vw .7vw .35vw 0}
+#bar{float:right}
+#channels button,#filters button{background:transparent;border-color:transparent;color:#bbcadc}
+#channels button{font-weight:bold;font-size:1.8vw}
+#channels .selected,#filters .selected{color:#62efd0;background:#15393e}
+#channels button:focus,#filters button:focus,button:focus{background:#e2fff9;color:#081324;outline:3px solid #5de8ce}
+#filters{clear:both;margin:.5vw 0}
+#filters button{padding:.32vw .85vw;margin-right:.45vw}
+#msg{font-size:1.32vw;margin:.6vw 0 1vw}
+#wall{margin-right:-1.3vw}
+.poster{display:inline-block;width:15.15%;padding:0;margin:0 1.5% 1.6vw 0;vertical-align:top;background:transparent;border:none;text-align:left;border-radius:.7vw}
+.poster:focus{box-shadow:0 0 0 .22vw #66f1d2}
+.art{display:block;position:relative;height:19.2vw;background:linear-gradient(150deg,#345367,#121f36);overflow:hidden;border-radius:.65vw}
+.poster:nth-child(3n+2) .art{background:linear-gradient(135deg,#604051,#231c38)}
+.poster:nth-child(3n) .art{background:linear-gradient(155deg,#245655,#122531)}
+.art i{position:absolute;left:8%;top:32%;width:84%;font-weight:bold;font-size:1.6vw;color:#fff;text-align:center;font-style:normal}
+.art img{position:absolute;width:100%;height:100%;left:0;top:0;object-fit:cover}
+.art strong{position:absolute;bottom:.5vw;right:.45vw;background:rgba(5,12,22,.86);color:#ffdc87;padding:.2vw .5vw;border-radius:.35vw;font-size:1.12vw;max-width:94%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.caption{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:1.42vw;padding:.55vw .32vw}
+#more{width:100%;margin-bottom:4vw}
+#resultsBack{margin-bottom:1vw}
+#search{clear:both}
+@media(max-width:850px){body,button,input,#msg,#channels button{font-size:17px}header{font-size:23px}header small{font-size:13px}.poster{width:31.8%}.art{height:40vw}.caption,.art i{font-size:16px}.art strong{font-size:13px}#bar{float:none}button{padding:7px}}
+#sorts button.selected{background:#62efd0;color:#092332}#sorts button:focus{outline:4px solid white}
+#sorts{display:inline-block}#filters{display:block}
 </style></head>
 <body><header>Libre<b>TV</b><small>LG　/　客厅版</small></header>
 <noscript>请开启浏览器的 JavaScript 功能。</noscript>
 <section id="login" hidden><h1>欢迎回来</h1><form id="auth"><input id="pw" type="password" placeholder="输入原站访问密码" aria-label="访问密码" required><button class="primary">进入</button></form></section>
 <section id="home" hidden>
-<form id="search"><input id="kw" placeholder="输入电影或剧集名称" aria-label="影片名称" required maxlength="100"><button class="primary">搜索</button><button type="button" id="settings">片源</button></form>
+<div id="bar"><button id="find">搜索</button><button id="settings">片源</button></div>
+<form id="search" hidden><input id="kw" placeholder="输入电影或剧集名称" aria-label="影片名称" required maxlength="100"><button class="primary">搜索</button></form>
 <div id="config" hidden><p id="count"></p><input id="url" placeholder="点播 API 或订阅网址" aria-label="片源网址"><button id="add">加点播源</button><button id="sub">加订阅</button><button id="clear">清除本机添加项</button></div>
 </section>
 <section id="detail" hidden><button id="back">‹ 返回搜索</button><h1 id="title"></h1><div id="episodes"></div></section>
 <section id="player" hidden><video id="v" controls playsinline tabindex="0"></video><br><button id="stop">‹ 返回选集</button><button id="play" class="primary">播放 / 暂停</button><button id="full">全屏</button><button id="next">下一集</button><button id="mode">切换线路</button></section>
+<div id="catalog" hidden><div id="channels"></div><div id="sorts"></div><div id="filters"></div></div>
+<button id="resultsBack" hidden>‹ 返回片库</button>
 <div id="msg" role="status">正在连接 LibreTV…</div>
 <button id="retry" onclick="location.reload()">重新加载</button>
-<div id="list"></div>
+<div id="grid" hidden><div id="wall"></div><button id="more">加载更多 ↓</button></div><div id="list"></div>
 <script>
 (function(){
 'use strict';
@@ -56,12 +139,14 @@ function show(id){
   screen=id;
   ['login','home','detail','player'].forEach(function(x){el(x).hidden=x!==id;});
   el('list').hidden=id!=='home';
+  el('resultsBack').hidden=id!=='home'||!results;
+  el('grid').hidden=el('catalog').hidden=id!=='home'||results;
   el('retry').hidden=true;
   msg(''); window.scrollTo(0,0);
 }
 function request(path,data,done,fail){
   var token=serial,x=new XMLHttpRequest();
-  x.open(data?'POST':'GET','/api/'+path,true); x.timeout=65000;
+  x.open(data?'POST':'GET',path==='@catalog'?'/LG':'/api/'+path,true); x.timeout=65000;
   if(data)x.setRequestHeader('Content-Type','application/json');
   function bad(s){if(token!==serial)return;if(fail)fail(s);else{msg(s);el('retry').hidden=false;}}
   x.onerror=x.ontimeout=function(){bad('连接超时或网络异常');};
@@ -85,12 +170,11 @@ function merge(arr){
 function ready(errors){
   var n=sources.length;
   el('count').textContent='已载入 '+n+' 个点播源，每次最多搜索前 50 个。';
-  el('config').hidden=!!n;
-  msg((n?'可搜索 '+Math.min(50,n)+' 个片源。':'请添加点播源或订阅。')+(errors?' 有 '+errors+' 个订阅加载失败。':''));
-  el(n?'kw':'url').focus();
+  if(errors)el('count').textContent+=' 有 '+errors+' 个订阅加载失败。';
+  sourceIndex=0;resetWall('channels',['movie','tv','cms'].indexOf(type));
 }
 function boot(){
-  show('loading');msg('正在读取站点设置…');
+  results=false;generation++;show('loading');msg('正在读取站点设置…');
   request('status',null,function(a){
     if(!a.passwordRequired){msg('请先在服务器配置访问密码。');return;}
     if(!a.verified){show('login');el('pw').focus();return;}
@@ -128,16 +212,153 @@ function button(parent,label,fn,info){
   if(info){var t=document.createElement('span');t.textContent=info;b.appendChild(t);}
   el(parent).appendChild(b);return b;
 }
-el('search').onsubmit=function(e){
-  e.preventDefault();var wd=el('kw').value.trim();if(!wd)return;
-  if(!sources.length){ready(0);return;}
-  serial++;el('config').hidden=true;el('list').textContent='';msg('正在搜索「'+wd+'」…');
-  request('search',{wd:wd,sources:sources.slice(0,50),filterAdult:true},function(a){
-    items=a.list||[];msg('找到 '+items.length+' 条结果'+(a.failures&&a.failures.length?' · '+a.failures.length+' 个源未响应':''));
-    items.forEach(function(it){
-      button('list',it.name,function(){
-        last=this;serial++;msg('正在读取剧集…');
-        var src=sources.filter(function(s){return s.key===it.sourceKey;})[0];
+var results=false;
+var type='movie',tag='热门',sort='recommend',pg=0,busy=false,more=true,seen={},generation=0,chosen=null,scrollY=0,sourceIndex=0;
+var labels={movie:['全部','华语','欧美','韩国','日本','动作','喜剧','爱情','科幻','悬疑','动画','纪录片'],tv:['全部','国产剧','美剧','韩剧','日剧','英剧','港剧','日本动画','综艺','纪录片']};
+var picks={movie:'流浪地球|我不是药神|长安三万里|哪吒之魔童降世|飞驰人生|热辣滚烫|无名之辈|人生大事|万里归途|你好，李焕英|疯狂的石头|让子弹飞|功夫|大话西游|英雄|千与千寻|龙猫|寻梦环游记|星际穿越|盗梦空间|阿甘正传|海上钢琴师|楚门的世界|怦然心动',tv:'漫长的季节|繁花|琅琊榜|庆余年|甄嬛传|知否知否应是绿肥红瘦|去有风的地方|开端|狂飙|三体|隐秘的角落|我的阿勒泰|人世间|大江大河|父母爱情|山海情|士兵突击|武林外传|家有儿女|西游记|请回答1988|老友记|神探夏洛克|生活大爆炸'};
+function menu(id,arr,current,fn){
+  el(id).textContent='';
+  arr.forEach(function(label,i){
+    var b=button(id,label,function(){fn(i,label);});
+    b.className=i===current?'selected':'';
+    b.setAttribute('aria-pressed',String(i===current));
+  });
+}
+function menus(){
+  menu('channels',['电影','电视剧','片源更新'],['movie','tv','cms'].indexOf(type),function(i){
+    type=['movie','tv','cms'][i];tag='热门';sort='recommend';resetWall('channels',i);
+  });
+  el('sorts').hidden=type==='cms';
+  if(type==='cms'){
+    menu('filters',sources.map(function(s){return s.name;}),sourceIndex,function(i){sourceIndex=i;resetWall('filters',i);});
+    return;
+  }
+  menu('sorts',['热门','最新','高分'],['recommend','time','rank'].indexOf(sort),function(i){
+    sort=['recommend','time','rank'][i];resetWall('sorts',i);
+  });
+  menu('filters',labels[type],tag==='热门'?0:labels[type].indexOf(tag),function(i,s){tag=i?s:'热门';resetWall('filters',i);});
+}
+function resetWall(row,index){
+  generation++;el('more').removeAttribute('data-retry');busy=false;pg=0;seen={};more=true;chosen=null;
+  el('retry').hidden=true;el('wall').textContent='';el('search').hidden=true;el('config').hidden=true;
+  menus();el(row).children[index].focus();loadPage();
+}
+function render(arr,src){
+  var count=0;
+  arr.forEach(function(it){
+    if(!it.title)return;
+    var key='k'+(it.id||it.title);
+    if(seen[key])return;
+    seen[key]=true;count++;
+    var b=button('wall','',function(){
+      chosen=b;scrollY=window.pageYOffset;el('kw').value=it.title;
+      if(src){openItem({vodId:it.id,name:it.title,sourceKey:src.key,sourceUrl:src.url},b);return;}
+      searchTitle(it.title);
+    });
+    b.className='poster';b.setAttribute('aria-label',it.title);
+    var art=document.createElement('span');art.className='art';b.appendChild(art);
+    var title=document.createElement('i');title.textContent=it.title;art.appendChild(title);
+    if(valid(it.cover)){
+      var image=document.createElement('img');image.alt='';image.hidden=true;
+      image.onload=function(){image.hidden=false;};image.onerror=function(){image.hidden=true;};
+      art.appendChild(image);image.setAttribute('data-src','/api/proxy?url='+enc(it.cover));
+    }
+    if(it.note||(it.rating&&Number(it.rating)>0)){
+      var badge=document.createElement('strong');badge.textContent=it.note||'★ '+it.rating;art.appendChild(badge);
+    }
+    var name=document.createElement('span');name.className='caption';name.textContent=it.title;b.appendChild(name);
+    b.onfocus=function(){if(el('more').getBoundingClientRect().top<window.innerHeight*1.35)loadPage();};
+  });
+  photos();return count;
+}
+function photos(){
+  var images=el('wall').querySelectorAll('img[data-src]');
+  for(var i=0;i<images.length;i++){
+    var img=images[i],r=img.getBoundingClientRect();
+    if(r.top<window.innerHeight*1.7&&r.bottom>-window.innerHeight){
+      img.src=img.getAttribute('data-src');img.removeAttribute('data-src');
+    }
+  }
+}
+function browsing(){return screen==='home'&&!el('catalog').hidden;}
+var scrollTimer,manualRetry=false;
+window.addEventListener('scroll',function(){
+  if(!browsing()||scrollTimer)return;
+  scrollTimer=setTimeout(function(){
+    scrollTimer=null;if(!browsing())return;
+    photos();
+    if(!manualRetry&&window.pageYOffset>0&&el('more').getBoundingClientRect().top<window.innerHeight*1.4)loadPage();
+  },100);
+});
+function notice(s){
+  el('more').textContent=s;
+  msg((sources.length?'':'尚未配置片源 · 请选择右上角「片源」添加。 ')+
+    (type==='cms'?(sources[sourceIndex]||{}).name||'片源更新':(type==='movie'?'电影':'电视剧')+' · '+(tag==='热门'?'全部':tag))+
+    '　共 '+el('wall').children.length+' 部　　方向键选片 · 确认打开');
+}
+function loadPage(){
+  if(!browsing()||busy||!more)return;
+  var src=type==='cms'?sources[sourceIndex]:null;
+  if(type==='cms'&&!src){more=false;notice('请先添加片源');return;}
+  var g=generation;
+  busy=true;manualRetry=false;notice('正在加载…');
+  function finish(data){
+    if(g!==generation)return;
+    var list=data.items||[];
+    var old=el('wall').children.length;
+    if(!list.length&&!pg){fallback();return;}
+    var added=render(list,src);
+    pg++;busy=false;more=!!added&&data.more!==false&&pg<1000;
+    notice(more?'加载更多 ↓':'已到底 · 返回顶部');
+    if(added&&document.activeElement===el('more'))el('wall').children[old].focus();
+  }
+  function fallback(){
+    if(g!==generation)return;
+    if(pg||src){
+      busy=false;manualRetry=true;notice('加载失败 · 按确认重试');return;
+    }
+    function backup(rows,label){
+      if(g!==generation)return;
+      busy=false;more=false;render(rows,null);notice('重新加载当前筛选');
+      msg('当前筛选暂不可用，显示'+label+'。'+(sources.length?' 可切换「片源更新」。':' 请先添加片源再播放。'));
+      el('more').setAttribute('data-retry','1');
+    }
+    function local(){
+      if(g!==generation)return;
+      if(sources.length&&tag==='热门'&&sort==='recommend'){
+        request('@catalog',{source:sources[0],page:1},function(a){
+          if(g!==generation)return;
+          if(!a.items||!a.items.length){titles();return;}
+          type='cms';sourceIndex=0;src=sources[0];menus();el('channels').children[2].focus();
+          finish(a);msg('榜单未响应，已切换到「片源更新」 · '+src.name);
+        },titles);
+      }else titles();
+    }
+    function titles(){backup(picks[type].split('|').map(function(title){return {title:title};}),'精选片名');}
+    request('hot-list?id='+(type==='movie'?'douban_movie_weekly':'douban_tv_chinese'),null,function(a){
+      if(a.items&&a.items.length)backup(a.items,'本周榜单');else local();
+    },local);
+  }
+  el('more').removeAttribute('data-retry');
+  request('@catalog',{source:src,type:type,tag:tag,sort:sort,page:pg+1},finish,fallback);
+}
+el('more').onclick=function(){
+  if(this.getAttribute('data-retry')){resetWall('channels',type==='movie'?0:1);return;}
+  if(more)loadPage();else{el('channels').children[['movie','tv','cms'].indexOf(type)].focus();window.scrollTo(0,0);}
+};
+el('find').onclick=function(){el('search').hidden=!el('search').hidden;if(!el('search').hidden)el('kw').focus();};
+function restore(){
+  results=false;serial++;busy=false;el('grid').hidden=el('catalog').hidden=false;el('resultsBack').hidden=true;el('list').textContent='';
+  el('config').hidden=true;el('search').hidden=true;el('retry').hidden=true;
+  if(chosen){chosen.focus();window.scrollTo(0,scrollY);}else el('channels').firstChild.focus();
+  if(!pg&&!el('wall').children.length)loadPage();else if(el('more').getAttribute('data-retry'))msg('当前显示备用片单');else notice(more?'加载更多 ↓':'已到底 · 返回顶部');
+  photos();
+}
+el('resultsBack').onclick=restore;
+
+function openItem(it,target){
+        last=target;serial++;busy=false;msg('正在读取剧集…');window.scrollTo(0,0);
+        var src=sources.filter(function(s){return it.sourceUrl?s.url===it.sourceUrl:s.key===it.sourceKey;})[0];
         if(!src){msg('片源已变更，请重新搜索');return;}
         request('detail?id='+enc(it.vodId)+'&source='+enc(JSON.stringify(src)),null,function(d){
           eps=d.episodes||[];if(!eps.length){msg('此片源没有可播放的剧集');return;}
@@ -145,12 +366,27 @@ el('search').onsubmit=function(e){
           eps.forEach(function(url,i){button('episodes',eps.length===1?'播放':'第 '+(i+1)+' 集',function(){start(i,false);});});
           el('episodes').firstChild.focus();
         });
+}
+el('search').onsubmit=function(e){
+  e.preventDefault();var wd=el('kw').value.trim();if(!wd)return;
+  chosen=null;searchTitle(wd);
+};
+function searchTitle(wd){
+  if(!sources.length){el('config').hidden=false;el('url').focus();msg('要播放「'+wd+'」，请先添加点播源或订阅。');return;}
+  results=true;busy=false;el('grid').hidden=el('catalog').hidden=true;
+  el('resultsBack').hidden=false;el('resultsBack').focus();window.scrollTo(0,0);
+  serial++;el('config').hidden=true;el('list').textContent='';msg('正在搜索「'+wd+'」…');
+  request('search',{wd:wd,sources:sources.slice(0,50),filterAdult:true},function(a){
+    items=a.list||[];msg('找到 '+items.length+' 条结果'+(a.failures&&a.failures.length?' · '+a.failures.length+' 个源未响应':''));
+    items.forEach(function(it){
+      button('list',it.name,function(){
+        openItem(it,this);
       },[it.year,it.remarks,it.sourceName].filter(Boolean).join(' · '));
     });
     if(items.length)el('list').firstChild.focus();
   });
 };
-el('back').onclick=function(){show('home');if(last)last.focus();};
+el('back').onclick=function(){show('home');if(!results)restore();else if(last)last.focus();};
 function start(i,p){
   var u=eps[i];if(!valid(u)){msg('该播放地址不受支持');return;}
   show('player');idx=i;proxy=p||/^http:/i.test(u);el('mode').hidden=/^http:/i.test(u);
@@ -170,9 +406,16 @@ el('stop').onclick=function(){v.pause();v.onerror=v.onplaying=null;v.removeAttri
 document.addEventListener('keydown',function(e){
   var k=e.keyCode,t=document.activeElement;
   if(k===461||k===27||(k===8&&t.tagName!=='INPUT')){
+    if(screen==='home'&&results){e.preventDefault();restore();return;}
     if(screen==='player'||screen==='detail'){e.preventDefault();el(screen==='player'?'stop':'back').click();}return;
   }
   if(k<37||k>40||t===v||(t.tagName==='INPUT'&&(k===37||k===39)))return;
+  if(t.className==='poster'&&(k===38||k===40)){
+    var cards=el('wall').children,at=Array.prototype.indexOf.call(cards,t);
+    var columns=window.innerWidth<=850?3:6,step=k===40?columns:-columns;
+    if(at+step>=0&&at+step<cards.length){e.preventDefault();cards[at+step].focus();photos();return;}
+    if(k===40){e.preventDefault();el('more').focus();loadPage();return;}
+  }
   var nodes=document.querySelectorAll('input,button,video'),best=null,min=Infinity;
   var r=t.getBoundingClientRect(),h=k===37||k===39;
   for(var i=0;i<nodes.length;i++){
@@ -183,7 +426,7 @@ document.addEventListener('keydown',function(e){
     var score=along+cross*1.6;
     if(score<min){min=score;best=n;}
   }
-  if(best){e.preventDefault();best.focus();}
+  if(best){e.preventDefault();best.focus();if(best.className==='poster')photos();}
 });
 boot();
 })();
