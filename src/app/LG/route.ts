@@ -606,6 +606,7 @@ el('find').onclick=function(){
   }
 };
 seed();seedPeople();
+remember("死期将至",["现在快死了","我死了又死","Death's Game","Spiel des Todes","死期將至","現在快死了","sqjz"]);
 function restore(){
   el('tools').hidden=el('actorMore').hidden=true;
   results=false;serial++;busy=false;el('grid').hidden=el('catalog').hidden=false;el('resultsBack').hidden=true;el('list').textContent='';

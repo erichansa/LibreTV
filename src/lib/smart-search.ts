@@ -190,6 +190,7 @@ const actorRows = [
     '马特·达蒙/Matt Damon|火星救援|谍影重重','威尔·史密斯/Will Smith|当幸福来敲门|黑衣人'
   ];
 const titleRows = [
+  "死期将至:现在快死了:我死了又死:Death's Game:Spiel des Todes:死期將至:現在快死了:sqjz",
   "流浪地球",
   "我不是药神",
   "长安三万里",

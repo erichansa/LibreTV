@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
+import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, isRelevant, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import type { SearchResponse, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
@@ -15,6 +15,16 @@ interface SearchBody {
 
 /** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
 const SEARCH_CACHE_TTL = 60 * 1000;
+
+// The same series may be indexed under different translated names.
+const seriesNames = ['死期将至','现在快死了','我死了又死',"Death's Game",'死期將至','現在快死了','Spiel des Todes','이재, 곧 죽습니다'];
+const seriesKeys = new Set(seriesNames.map(normalizeTitle));
+function isSeriesQuery(wd:string) {
+  return seriesKeys.has(normalizeTitle(wd));
+}
+function seriesMatch(title:string) {
+  return seriesNames.some(name=>isRelevant(title,name));
+}
 
 /** 缓存键：wd + 成人过滤 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
 function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
@@ -91,10 +101,11 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
   });
 
   const base = source.url.replace(/\/+$/, '');
-  const fetchPage = async (page: number) => {
-    const api = `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
+  const fetchPage = async (page: number, term = wd) => {
+    const api = `${base}?ac=videolist&wd=${encodeURIComponent(term)}&pg=${page}`;
     const res = await fetchUpstream(api, {
-      timeoutMs: 8000,
+      timeoutMs: term===wd ? 8000 : 1800,
+      ...(term===wd?{}:{retries:0}),
       headers: cmsRequestHeaders(),
       signal: controller.signal,
     });
@@ -119,6 +130,19 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
         })
       );
       list.push(...extraPages.flat());
+    }
+    // Do not mistake unrelated namesakes for the 2023 series. Limit retries to
+    // one page per alias, within the original timeout and source policy.
+    if (isSeriesQuery(wd)) {
+      const found = () => list.some(item => seriesMatch(item.name) &&
+        (!item.year || /202[34]/.test(item.year)) && !item.isAdult);
+      for (const alias of seriesNames.slice(0,4)) {
+        if (controller.signal.aborted || found() || Date.now()-start > SEARCH_SOURCE_TIMEOUT_MS-2000) break;
+        if (alias === wd) continue;
+        try {
+          list.push(...parseSearchList(await fetchPage(1,alias),source));
+        } catch { /* An optional alias failure must not discard earlier matches. */ }
+      }
     }
     return { sourceKey: source.key, ok: true, list };
   };
@@ -162,7 +186,7 @@ function aggregateOutcomes(outcomes: SourceSearchOutcome[], wd: string, filterAd
 
   list = filterAdultResults(list, filterAdult);
   // 部分源站做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」），按关键词过滤
-  list = filterRelevantResults(list, wd);
+  list = isSeriesQuery(wd) ? list.filter(item=>seriesMatch(item.name)) : filterRelevantResults(list, wd);
 
   // 精确命中（忽略标点差异）排在最前，其余按名称（与旧版一致），名称相同按源名
   const exact = normalizeTitle(wd);
