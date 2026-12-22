@@ -2,7 +2,8 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { actorSearch, applyFilters, buildIndex, catalog, choices, emptyFilters, fieldKeys, fields, suggest, type Metadata, type Row } from '@/lib/smart-search';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
 import { DetailModal } from '@/components/detail-modal';
@@ -90,11 +91,92 @@ function HomeContent() {
     [selectedKeys, sourceHealth, subscriptions]
   );
 
+  const searchHistory = useSearchHistory(input);
+  const actorQuery = searchParams.get('by') === 'actor';
+  const [actorMode, setActorMode] = useState(actorQuery);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [filters, setFilters] = useState(emptyFilters);
+  const [metadata, setMetadata] = useState<Metadata[]>([]);
+  const [known, setKnown] = useState<Row[]>([]);
+  const [loadingIndex, setLoadingIndex] = useState(false);
+  const pageIndex = useRef(0);
+  const queryClient = useQueryClient();
+  const index = useMemo(() => buildIndex(metadata), [metadata]);
+  const actor = useMemo(() => actorQuery ? index.people.find(p => p.names.includes(urlQuery)) : undefined, [index, actorQuery, urlQuery]);
+  const hints = useMemo(() => suggest(actorMode ? index.people : index.titles, input), [index, actorMode, input]);
+  const withHints = open && !!input.trim();
+  const historyVisible = searchHistory.visible && !input.trim() && !actorMode;
+  const expanded = historyVisible || withHints;
+  const highlighted = active >= 0 ? active : (/^[a-z0-9 .'-]+$/i.test(input.trim()) && input.trim().length>=2 && hints.length ? 0 : hints.length);
+  const wrapper = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if (withHints && active>=0) document.getElementById('suggest-'+active)?.scrollIntoView({block:'nearest'});
+  },[withHints,active]);
+
+  function learn(rows: Metadata[]) {
+    setMetadata(prev => {
+      const byName = new Map(prev.map(row => [row.name, row]));
+      for (const { name, aliases, cast } of rows) {
+        if (!name) continue;
+        const old = byName.get(name);
+        byName.set(name, {name, aliases: aliases || old?.aliases, cast: cast || old?.cast});
+      }
+      return Array.from(byName.values()).slice(-1200);
+    });
+  }
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('home.titles.v1') || '[]');
+      if (Array.isArray(saved)) learn(saved.filter(r => typeof r?.name === 'string' &&
+        (!r.cast || typeof r.cast === 'string') && (!r.aliases || (Array.isArray(r.aliases) && r.aliases.every((a:unknown) => typeof a === 'string')))));
+    } catch { /* Optional local cache. */ }
+    const cache = queryClient.getQueryCache();
+    function collect(key:unknown, data:unknown) {
+      if (!data || !['douban','hot-list','bangumi-calendar'].includes(String(key))) return;
+      const d = data as {items?:{title:string}[]; days?:{items:{title:string}[]}[]};
+      const titles = d.items || d.days?.flatMap(day => day.items) || [];
+      if (titles.length) learn(titles.map(t => ({ name:t.title })));
+    }
+    cache.getAll().forEach(q => collect(q.queryKey[0], q.state.data));
+    return cache.subscribe(event => {
+      if (event.type === 'updated' && event.action.type === 'success') collect(event.query.queryKey[0], event.query.state.data);
+    });
+  }, [queryClient]);
+  useEffect(() => {
+    if (metadata.length) {
+      try { localStorage.setItem('home.titles.v1', JSON.stringify(metadata)); } catch { /* Storage may be disabled. */ }
+    }
+  }, [metadata]);
+  useEffect(() => {
+    const dismiss = (e:PointerEvent) => { if (!wrapper.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, []);
+  useEffect(() => {
+    setActorMode(actorQuery); setActive(-1); setOpen(false); setFilters(emptyFilters); setStreamedOutcomes([]);
+  }, [actorQuery,urlQuery]);
+  async function expandIndex(silent = false) {
+    const sources = selectedSources.filter(s => !s.isAdult);
+    if (!sources.length || loadingIndex) return;
+    const pos = pageIndex.current++;
+    setLoadingIndex(true);
+    try {
+      const data = await catalog(sources[pos % sources.length], 1 + Math.floor(pos / sources.length), new AbortController().signal);
+      learn(data.items);
+      setKnown(prev => [...prev,...data.items].slice(-1000));
+      if (!silent) toast('已读取 ' + data.items.length + ' 条片库记录', 'info');
+    } catch {
+      if (!silent) toast('片源暂时无法加载，请重试', 'warning');
+    } finally { setLoadingIndex(false); }
+  }
+
   const searchQuery = useQuery({
-    queryKey: ['search', urlQuery, selectedKeys, yellowFilter],
+    queryKey: [actorQuery ? 'actor-search' : 'search', urlQuery, selectedKeys, yellowFilter],
     // 与 runSearch 的截断规则保持一致：顶栏搜索 / 手动构造长链接不会绕过上限
     queryFn: ({ signal }) => {
       setStreamedOutcomes([]);
+      if (actorQuery) return actorSearch(urlQuery.slice(0,100),actor,selectedSources.filter(s => !s.isAdult),signal,known);
       return api.search(urlQuery.slice(0, 100), selectedSources, yellowFilter, {
         signal,
         // 逐源结算即更新：结果边搜边渲染，同时滚动健康度
@@ -117,9 +199,13 @@ function HomeContent() {
   });
 
   // 最近搜索改为搜索框下拉（聚焦展开、按输入过滤），不再常驻首屏
-  const searchHistory = useSearchHistory(input);
 
-  const runSearch = (q: string) => {
+
+  useEffect(() => {
+    if (searchQuery.data?.list.length) learn(searchQuery.data.list);
+  }, [searchQuery.data]);
+
+  const runSearch = (q: string, byActor = false) => {
     const query = q.trim().slice(0, 100);
     if (!query) {
       toast('请输入搜索内容', 'info');
@@ -130,8 +216,9 @@ function HomeContent() {
       toast('请先在设置中添加并勾选点播源', 'warning');
       return;
     }
-    router.push(`/?s=${encodeURIComponent(query)}`, { scroll: false });
-    searchHistory.record(query);
+    setFilters(emptyFilters);setInput(query); setActorMode(byActor); setActive(-1); setOpen(false); searchHistory.close();
+    router.push('/?s=' + encodeURIComponent(query) + (byActor ? '&by=actor' : ''), { scroll: false });
+    if (!byActor) searchHistory.record(query);
   };
 
   const pickHistory = (text: string) => {
@@ -156,7 +243,15 @@ function HomeContent() {
       .filter((o) => !o.ok)
       .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
   // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
-  const groups = useMemo(() => aggregateResults(list), [list]);
+  const filtered = useMemo(() => applyFilters(list,filters),[list,filters]);
+  const groups = useMemo(() => aggregateResults(filtered), [filtered]);
+  const options = useMemo(() => fieldKeys.map(k => ({k,values:choices(list,k)})),[list]);
+  function submit(literal=false) {
+    const raw = input.trim();
+    const auto = /^[a-z0-9 .'-]+$/i.test(raw) && raw.length >= 2;
+    const target = literal ? raw : (withHints ? hints[active]?.name : undefined) || (auto ? hints[0]?.name : undefined) || raw;
+    runSearch(target,actorMode);
+  }
 
   // 分批渲染：新一次搜索（groups 变化）时重置回首批
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
@@ -189,12 +284,29 @@ function HomeContent() {
           )}
           {urlQuery && <h1 className="sr-only">LibreTV 视频搜索</h1>}
           {/* 定位容器比胶囊宽一圈：浮层按它的宽度对齐，接缝处不会与胶囊边框错位 1px */}
+          <div ref={wrapper} className="relative w-full max-w-2xl" onBlur={e=>{
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOpen(false);
+          }}>
+          <div className="flex items-center gap-1 mb-2 text-sm">
+            {['片名','演员'].map((label,i) => (
+              <button type="button" key={label} aria-pressed={actorMode===(i===1)}
+                className={cn('px-4 py-1.5 rounded-lg font-medium',actorMode===(i===1)?'bg-accent/15 text-accent':'text-muted hover:bg-hover')}
+                onClick={()=>{
+                  setActorMode(i===1);setActive(-1);setOpen(true);searchHistory.close();
+                  inputRef.current?.focus();inputRef.current?.select();
+                }}>{label}</button>
+            ))}
+            <button type="button" className="ml-auto text-xs text-muted hover:text-accent px-2 py-2"
+              disabled={loadingIndex} onClick={()=>void expandIndex()}>
+              {loadingIndex?'载入中…':'扩充片库'}
+            </button>
+          </div>
           <div ref={searchHistory.containerRef} className="relative w-full max-w-2xl">
             <form
               className="w-full"
               onSubmit={(e) => {
                 e.preventDefault();
-                runSearch(input);
+                submit();
               }}
             >
               {/* 输入框与搜索按钮合并为一个胶囊：内部无边框，焦点态由容器统一表达；
@@ -206,7 +318,7 @@ function HomeContent() {
                   // 右侧与上下不留内边距，由搜索按钮拉伸填满、与搜索框边缘贴合
                   'flex items-stretch min-h-12 pl-4 border',
                   'transition-[background-color,border-color,border-radius] duration-200',
-                  searchHistory.visible
+                  expanded
                     ? // 展开时：外框（含上圆角）沿用输入框的聚焦样式不变，只把底边改为内部分隔线，
                       // 使输入区在展开状态下仍是边界清晰的独立输入框，而非与列表糊成一片
                       'rounded-t-xl rounded-b-none border-accent border-b-line bg-surface-raised'
@@ -216,22 +328,37 @@ function HomeContent() {
                 <input
                   ref={inputRef}
                   className="flex-1 min-w-0 pr-2 bg-transparent text-sm text-content placeholder:text-faint focus:outline-none"
-                  placeholder="输入影片名称..."
+                  placeholder={actorMode?'演员姓名、首字母或英文名，如 ldh、Jackie':'片名、拼音首字母或英文，如 lldq、bat'}
+                  autoComplete="off" spellCheck={false}
                   value={input}
                   maxLength={100}
                   onChange={(e) => {
-                    setInput(e.target.value);
+                    setInput(e.target.value); setActive(-1); setOpen(true);
                     searchHistory.resetActive();
                   }}
-                  onFocus={searchHistory.onFocus}
-                  onKeyDown={(e) => searchHistory.onKeyDown(e, pickHistory)}
+                  onFocus={()=>{
+                    setOpen(true);searchHistory.onFocus();
+                    if(!pageIndex.current) void expandIndex(true);
+                  }}
+                  onKeyDown={e=>{
+                    if(e.nativeEvent.isComposing)return;
+                    if(e.key==='Escape'){setActive(-1);setOpen(false);searchHistory.close();return;}
+                    if(e.key==='Enter'&&e.shiftKey){e.preventDefault();submit(true);return;}
+                    if(withHints && (e.key==='ArrowDown'||e.key==='ArrowUp')){
+                      e.preventDefault();
+                      const count=hints.length+1;
+                      setActive((highlighted+(e.key==='ArrowDown'?1:count-1))%count);
+                    }else if(withHints&&e.key==='Enter'&&active===hints.length){
+                      e.preventDefault();submit(true);
+                    }else if(historyVisible)searchHistory.onKeyDown(e,pickHistory);
+                  }}
                   role="combobox"
-                  aria-label="搜索影片"
-                  aria-expanded={searchHistory.visible}
-                  aria-controls="home-search-history"
+                  aria-label={actorMode?"搜索演员":"搜索影片"}
+                  aria-expanded={expanded}
+                  aria-controls={withHints?"home-suggestions":"home-search-history"}
                   aria-autocomplete="list"
                   aria-activedescendant={
-                    searchHistory.visible && searchHistory.activeIndex >= 0
+                    withHints ? 'suggest-'+highlighted : historyVisible && searchHistory.activeIndex >= 0
                       ? `home-search-history-${searchHistory.activeIndex}`
                       : undefined
                   }
@@ -241,7 +368,7 @@ function HomeContent() {
                     type="button"
                     className="shrink-0 self-center mr-1 p-1.5 rounded-full text-faint hover:text-content hover:bg-hover transition-colors"
                     onClick={() => {
-                      setInput('');
+                      setInput(''); setActive(-1);setOpen(true);
                       searchHistory.resetActive();
                       inputRef.current?.focus();
                     }}
@@ -257,7 +384,7 @@ function HomeContent() {
                   className={cn(
                     'btn-primary shrink-0 px-4 font-medium transition-[background-color,filter] active:brightness-90',
                     '!rounded-l-none',
-                    searchHistory.visible ? '!rounded-tr-xl !rounded-br-none' : '!rounded-r-xl'
+                    expanded ? '!rounded-tr-xl !rounded-br-none' : '!rounded-r-xl'
                   )}
                 >
                   <Icon name="search" className="w-4 h-4" />
@@ -267,7 +394,21 @@ function HomeContent() {
             </form>
 
             {/* 最近搜索：与输入框无缝拼接；浮层不占文档流，出现/消失不会顶动下方内容 */}
-            {searchHistory.visible && (
+            {withHints && (
+              <div id="home-suggestions" role="listbox" aria-label="搜索建议" className="max-h-[55vh] overflow-y-auto absolute z-40 w-full rounded-b-xl border border-t-0 border-accent shadow-xl bg-surface-raised p-1.5 text-sm">
+                {[...hints.map(h=>h.name),input.trim()].map((name,i)=>{
+                  const literal=i===hints.length;
+                  const selected=highlighted===i;
+                  return <button key={i} id={'suggest-'+i} type="button" role="option" aria-selected={selected}
+                    className={cn('w-full flex items-center justify-between gap-3 px-3 py-2 text-left rounded-lg hover:bg-hover',selected?'bg-accent/15 text-accent':'text-content')}
+                    onClick={()=>runSearch(name,actorMode)}>
+                    <span className="truncate">{literal?'按原文搜「'+name+'」':name}</span>
+                    <span className="shrink-0 text-xs text-muted">{literal?'Shift + Enter':actorMode?'演员':'片名'}</span>
+                  </button>;
+                })}
+              </div>
+            )}
+            {historyVisible && (
               <SearchHistoryDropdown
                 id="home-search-history"
                 matches={searchHistory.matches}
@@ -277,6 +418,7 @@ function HomeContent() {
                 onClearAll={searchHistory.clearAll}
               />
             )}
+          </div>
           </div>
         </section>
 
@@ -288,18 +430,41 @@ function HomeContent() {
                 “<span className="text-content">{urlQuery}</span>” 的搜索结果
                 {isSearching ? (
                   <span className="text-faint">
-                    （已就绪 {streamedOutcomes.length}/{selectedSources.length} 个源…）
+                    {actorQuery?'（正在核对演员表…）':'（已就绪 '+streamedOutcomes.length+'/'+selectedSources.length+' 个源…）'}
                   </span>
                 ) : (
                   searchQuery.data && (
                     <span className="text-faint">
-                      （{groups.length} 部影片 · {list.length} 条结果{failures.length > 0 && `，${failures.length} 个源失败`}）
+                      （{groups.length} 部影片 · {filtered.length}/{list.length} 条结果{failures.length > 0 && `，${failures.length} 个源失败`}）
                     </span>
                   )
                 )}
               </h2>
             </div>
 
+            {actorQuery && actor?.films.length ? (
+              <div className="flex flex-wrap gap-2 mb-4 text-sm items-center">
+                <span className="text-muted">代表作 · 点片名另查</span>
+                {actor.films.map(film=><button key={film} className="btn-ghost btn-sm" onClick={()=>runSearch(film)}>{film}</button>)}
+              </div>
+            ) : null}
+            {list.length>0 && <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
+              {options.map(({k,values})=>values.length>1||filters[k]?(
+                <select key={k} aria-label={fields[k]} value={filters[k]}
+                  className="rounded-lg border border-line bg-chip text-content px-3 py-2 max-w-full"
+                  onChange={e=>setFilters({...filters,[k]:e.target.value})}>
+                  <option value="">全部{fields[k]}</option>
+                  {values.map(value=><option key={value} value={value}>{value}</option>)}
+                </select>
+              ):null)}
+              <select aria-label="排序" value={filters.sort}
+                onChange={e=>setFilters({...filters,sort:e.target.value})}
+                className="rounded-lg border border-line bg-chip text-content px-3 py-2">
+                <option value="">默认排序</option><option value="new">年份从新到旧</option>
+                <option value="old">年份从旧到新</option><option value="name">片名 A–Z</option>
+              </select>
+              {Object.values(filters).some(Boolean)&&<button className="btn-ghost btn-sm" onClick={()=>setFilters(emptyFilters)}>重置筛选</button>}
+            </div>}
             {failures.length > 0 && (
               <div className="mb-3 text-xs bg-chip rounded-lg px-3 py-2 flex flex-wrap gap-x-3 gap-y-1">
                 <span className="text-faint">{isSearching ? '以下源暂时无响应：' : '部分点播源请求失败：'}</span>
@@ -328,6 +493,8 @@ function HomeContent() {
 
             {selectedSources.length === 0 ? (
               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
+            ) : list.length && !filtered.length ? (
+              <EmptyState icon="search" title="没有符合筛选条件的影片" description="请重置筛选或选择其他条件" />
             ) : list.length > 0 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
@@ -357,7 +524,7 @@ function HomeContent() {
               <EmptyState
                 icon="search"
                 title="没有找到匹配的结果"
-                description="请尝试其他关键词或更换点播源"
+                description={actorQuery?'部分片源不提供演员检索，可点代表作按片名查找或更换片源':'请尝试其他关键词或更换点播源'}
                 className="!py-16"
               />
             )}
